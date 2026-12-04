@@ -358,7 +358,22 @@ pub fn get_gene_list(
         }
 
         let scaffold_seq = scaffold_seq.unwrap();
-        if start == 0 || end < start || end > scaffold_seq.len() {
+        // Bakta records a gene that crosses the origin of a circular contig
+        // as end = length + the bases that continue from position 1. A linear
+        // slice cannot represent that, so the CDS is left out of the pangenome
+        // and the rest of the file is kept.
+        if end > scaffold_seq.len() {
+            log::warn!(
+                "Skipping CDS {} on {} at {}..{}: end is past the contig ({} bp)",
+                gene_id,
+                seqid,
+                start,
+                end,
+                scaffold_seq.len()
+            );
+            continue;
+        }
+        if start == 0 || end < start {
             anyhow::bail!(
                 "GFF gene {} has out-of-range coordinates {}..{}",
                 gene_id,
@@ -568,6 +583,33 @@ mod tests {
             assert_eq!(translate(dna, 11), translate_str(dna, 11));
             assert_eq!(reverse_complement(dna), reverse_complement_chars(dna));
         }
+    }
+
+    #[test]
+    fn overhanging_cds_is_skipped_and_the_rest_of_the_file_is_kept() {
+        let dna = format!("ATG{}TAA", "A".repeat(30));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("sample.gff");
+        std::fs::write(
+            &path,
+            format!(
+                "##gff-version 3\n\
+                 contig\tBakta\tCDS\t1\t{length}\t.\t+\t0\tID=keep;gene=okA\n\
+                 contig\tBakta\tCDS\t20\t{past}\t.\t+\t0\tID=KPN_05291;gene=wrapA\n\
+                 ##FASTA\n\
+                 >contig\n\
+                 {dna}\n",
+                length = dna.len(),
+                past = dna.len() + 14,
+            ),
+        )
+        .unwrap();
+
+        let genes = get_gene_list(path.to_str().unwrap(), 0, false, 11).unwrap();
+
+        assert_eq!(genes.len(), 1);
+        assert_eq!(genes[0].annotation_id, "keep");
+        assert_eq!(genes[0].dna_sequence.len(), 36);
     }
 
     #[test]
