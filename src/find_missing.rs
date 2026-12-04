@@ -645,7 +645,21 @@ fn search_gff_file(
         let (sequence, _) = contigs
             .get(fields[0])
             .with_context(|| format!("Missing contig {} in {}", fields[0], gff_file))?;
-        if start == 0 || end < start || end > sequence.len() {
+        // The initial reader already left an origin-spanning CDS out of the
+        // pangenome. This second pass must do the same, or the search aborts
+        // on a gene it will never use as an anchor.
+        if end > sequence.len() {
+            log::warn!(
+                "Skipping CDS {} on {} at {}..{}: end is past the contig ({} bp)",
+                id,
+                fields[0],
+                start,
+                end,
+                sequence.len()
+            );
+            continue;
+        }
+        if start == 0 || end < start {
             anyhow::bail!("Out-of-range GFF coordinates for annotation {}", id);
         }
         if annotations.insert(id, (fields[0], start, end)).is_some() {
@@ -1311,6 +1325,36 @@ fn translate_refound(dna: &str) -> String {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn origin_spanning_cds_does_not_abort_the_missing_gene_search() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let gff = dir.path().join("isolate.gff");
+        std::fs::write(
+            &gff,
+            "##gff-version 3\ncontig\ttest\tCDS\t1\t3\t.\t+\t0\tID=keep\ncontig\ttest\tCDS\t8\t12\t.\t+\t0\tID=wrap\n##FASTA\n>contig\nATGAAATAG\n",
+        )?;
+        let hits = search_gff_file(
+            gff.to_str().unwrap(),
+            &GenomeSearch::default(),
+            &HashMap::new(),
+            0,
+            &RefindOptions {
+                search_radius: 0,
+                prop_match: 0.0,
+                pairwise_id_thresh: 0.0,
+                merge_id_thresh: 0.0,
+                remove_by_consensus: false,
+                only_valid_genes: false,
+                creation_order_ties: false,
+                verbose: false,
+            },
+            None,
+            &RefindCache::default(),
+        )?;
+        assert!(hits.hits.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn query_cache_shares_prepared_matchers_across_workers() {
