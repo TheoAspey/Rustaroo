@@ -16,7 +16,7 @@ COPY LICENSE /usr/share/licenses/rustaroo/LICENSE
 
 LABEL org.opencontainers.image.title="Rustaroo" \
       org.opencontainers.image.description="Rustaroo with CD-HIT and MAFFT" \
-      org.opencontainers.image.source="https://github.com/Stgeorge2002/Rustaroo" \
+      org.opencontainers.image.source="https://github.com/TheoAspey/Rustaroo" \
       org.opencontainers.image.licenses="MIT"
 
 WORKDIR /data
