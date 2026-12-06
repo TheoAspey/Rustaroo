@@ -275,12 +275,23 @@ pub fn generate_common_struct_presence_absence(
     Ok(())
 }
 
-/// Write GML graph file (NetworkX-compatible format)
-pub fn write_gml(graph: &Graph<GeneNode, GeneEdge>, output_path: &str) -> Result<()> {
+/// Write GML that Panaroo's graph merger can load.
+///
+/// `isolateNames` is a NetworkX list, including when there is one genome:
+/// Panaroo flattens that attribute with `chain.from_iterable`, which walks
+/// the characters of a bare string. Centroids, DNA, and protein are one
+/// semicolon-joined string each, because the merger calls `.split(";")`
+/// on them. Members, sequence IDs, and lengths stay lists.
+pub fn write_gml(
+    graph: &Graph<GeneNode, GeneEdge>,
+    isolate_names: &[impl AsRef<str>],
+    output_path: &str,
+) -> Result<()> {
     let mut file = BufWriter::new(File::create(output_path)?);
 
     writeln!(file, "graph [")?;
     writeln!(file, "  directed 0")?;
+    write_gml_string_list(&mut file, "  ", "isolateNames", isolate_names)?;
 
     // Write nodes
     for node_idx in graph.node_identifiers() {
@@ -297,7 +308,7 @@ pub fn write_gml(graph: &Graph<GeneNode, GeneEdge>, output_path: &str) -> Result
             "    mergedDNA {}",
             if node.merged_dna { 1 } else { 0 }
         )?;
-        write_gml_list(&mut file, "centroid", &node.centroid, true)?;
+        write_gml_joined(&mut file, "centroid", &node.centroid)?;
         write_gml_list(
             &mut file,
             "members",
@@ -307,8 +318,8 @@ pub fn write_gml(graph: &Graph<GeneNode, GeneEdge>, output_path: &str) -> Result
         let mut seq_ids: Vec<_> = node.seq_ids.iter().collect();
         seq_ids.sort();
         write_gml_list(&mut file, "seqIDs", &seq_ids, true)?;
-        write_gml_list(&mut file, "dna", &node.dna, true)?;
-        write_gml_list(&mut file, "protein", &node.protein, true)?;
+        write_gml_joined(&mut file, "dna", &node.dna)?;
+        write_gml_joined(&mut file, "protein", &node.protein)?;
         write_gml_list(&mut file, "lengths", &node.lengths, false)?;
         writeln!(file, "    longCentroidID {}", node.long_centroid_id.0)?;
         writeln!(
@@ -357,6 +368,31 @@ fn escape_gml(s: &str) -> String {
         }
     }
     escaped
+}
+
+/// One GML string. Panaroo splits this value on `;` after NetworkX reads it.
+fn write_gml_joined(file: &mut impl Write, key: &str, values: &[String]) -> Result<()> {
+    writeln!(
+        file,
+        "    {} \"{}\"",
+        key,
+        escape_gml(&values.join(";"))
+    )?;
+    Ok(())
+}
+
+/// NetworkX list. The start marker keeps a single value a list on read.
+fn write_gml_string_list(
+    file: &mut impl Write,
+    indent: &str,
+    key: &str,
+    values: &[impl AsRef<str>],
+) -> Result<()> {
+    writeln!(file, "{indent}{key} \"_networkx_list_start\"")?;
+    for value in values {
+        writeln!(file, "{indent}{key} \"{}\"", escape_gml(value.as_ref()))?;
+    }
+    Ok(())
 }
 
 fn write_gml_list<T: std::fmt::Display>(
@@ -426,11 +462,11 @@ mod tests {
         let mut graph = Graph::default();
         let first = graph.add_node(GeneNode {
             size: 1,
-            centroid: vec!["0_0_1".into()],
+            centroid: vec!["0_0_1".into(), "1_0_2".into()],
             members: std::collections::BTreeSet::from([0]),
             seq_ids: HashSet::from(["0_0_1".into()]),
-            dna: vec!["ATGAAA".into()],
-            protein: vec!["MK".into()],
+            dna: vec!["ATGAAA".into(), "ATGCCC".into()],
+            protein: vec!["MK".into(), "MP".into()],
             lengths: vec![6],
             long_centroid_id: (6, "0_0_1".into()),
             annotation: "a\"b&c".into(),
@@ -446,13 +482,23 @@ mod tests {
                 ..GeneEdge::default()
             },
         );
-        write_gml(&graph, path.to_str().unwrap())?;
+        write_gml(
+            &graph,
+            &["genome_a".to_string()],
+            path.to_str().unwrap(),
+        )?;
         let output = std::fs::read_to_string(path)?;
+        assert!(output.contains(
+            "isolateNames \"_networkx_list_start\"\n  isolateNames \"genome_a\""
+        ));
         assert!(output.contains("label \"0\""));
-        assert!(output.contains("centroid \"_networkx_list_start\"\n    centroid \"0_0_1\""));
+        assert!(output.contains("centroid \"0_0_1;1_0_2\""));
+        assert!(!output.contains("centroid \"_networkx_list_start\""));
         assert!(output.contains("members \"_networkx_list_start\"\n    members 0"));
         assert!(output.contains("seqIDs \"_networkx_list_start\"\n    seqIDs \"0_0_1\""));
-        assert!(output.contains("dna \"_networkx_list_start\"\n    dna \"ATGAAA\""));
+        assert!(output.contains("dna \"ATGAAA;ATGCCC\""));
+        assert!(output.contains("protein \"MK;MP\""));
+        assert!(!output.contains("dna \"_networkx_list_start\""));
         assert!(output.contains("annotation \"a&#34;b&#38;c\""));
         Ok(())
     }

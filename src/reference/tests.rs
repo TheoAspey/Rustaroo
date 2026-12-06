@@ -382,7 +382,23 @@ fn finalized_real_graph_remains_unchanged() -> Result<()> {
         .iter()
         .map(|name| std::fs::read(dir.path().join(name)))
         .collect::<std::io::Result<_>>()?;
-    write_gml(&graph, dir.path().join("before.gml").to_str().unwrap())?;
+    let isolate_names: Vec<String> = fixture
+        .input_files
+        .iter()
+        .map(|file| {
+            Path::new(file)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    write_gml(
+        &graph,
+        &isolate_names,
+        dir.path().join("before.gml").to_str().unwrap(),
+    )?;
     let started = std::time::Instant::now();
     generate_pan_genome_reference(
         &graph,
@@ -397,7 +413,11 @@ fn finalized_real_graph_remains_unchanged() -> Result<()> {
         graph.node_count()
     );
     assert_eq!(snapshot(&graph)?, before);
-    write_gml(&graph, dir.path().join("after.gml").to_str().unwrap())?;
+    write_gml(
+        &graph,
+        &isolate_names,
+        dir.path().join("after.gml").to_str().unwrap(),
+    )?;
     assert_eq!(
         std::fs::read(dir.path().join("before.gml"))?,
         std::fs::read(dir.path().join("after.gml"))?

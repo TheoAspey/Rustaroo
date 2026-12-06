@@ -670,7 +670,11 @@ fn run_rustaroo_pipeline(
         let graph_files = || -> Result<std::time::Duration> {
             let stage_started = Instant::now();
             let gml_file = outdir_path.join("final_graph.gml");
-            output::write_gml(&graph, gml_file.to_str().unwrap())?;
+            let mut isolate_names: Vec<_> = mems_to_isolates.iter().collect();
+            isolate_names.sort_by_key(|(member, _)| *member);
+            let isolate_names: Vec<&str> =
+                isolate_names.iter().map(|(_, name)| name.as_str()).collect();
+            output::write_gml(&graph, &isolate_names, gml_file.to_str().unwrap())?;
             output::write_summary_stats(&graph, &outdir, all_genes.len())?;
             output::generate_common_struct_presence_absence(
                 &graph,
