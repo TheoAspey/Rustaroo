@@ -16,7 +16,7 @@ mod tests;
 
 use self::evidence::{alleles_of, cluster_reps, joined_allele, joined_models, membership_loci};
 use self::fxhash::{HashMap as FxMap, HashSet as FxSet};
-use self::genetic_code::{is_intact, translate, uppercase_dna};
+use self::genetic_code::{is_intact, translate, uppercase_dna_into_bytes};
 use self::model::{Call, Pools};
 use self::reference::{choose_reference, Allele, Choice, OtherGenes};
 use crate::line_reader::LineReader;
@@ -33,13 +33,19 @@ use std::path::Path;
 
 pub struct Member {
     id: String,
-    sample: usize,
+    sample: u32,
     cluster: u32,
-    scaffold: String,
+    scaffold: u32,
     annotation: String,
-    dna: String,
+    dna: u32,
     refound: bool,
     location: Option<Location>,
+}
+
+pub(crate) struct LoadedMembers {
+    members: Vec<Member>,
+    dna_pool: Vec<String>,
+    scaffold_pool: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -54,11 +60,11 @@ struct Location {
 struct SampleLocations {
     contigs: FxMap<String, u32>,
     lengths: Vec<usize>,
-    annotations: FxMap<(String, String), Location>,
+    annotations: FxMap<String, FxMap<String, Location>>,
 }
 
 /// Annotations needed from one sample: scaffold -> annotation IDs.
-type NeededAnnotations = FxMap<String, FxSet<String>>;
+type NeededAnnotations<'a> = FxMap<&'a str, FxSet<&'a str>>;
 
 struct Selected {
     choice: Choice,
@@ -100,7 +106,7 @@ pub struct ReferencePreload<'g> {
     /// Node position and kind of the first structural error, if any; the
     /// families map and members are only complete without one.
     structure_error: Option<(usize, StructureError)>,
-    members: Option<Result<Vec<Member>>>,
+    members: Option<Result<LoadedMembers>>,
     _graph: std::marker::PhantomData<&'g ()>,
 }
 
@@ -198,80 +204,145 @@ pub fn generate_pan_genome_reference_with(
         }
     }
 
-    let mut members = members.expect("members are read when the structure is valid")?;
-    let mut needed = vec![NeededAnnotations::default(); input_files.len()];
-    for member in &members {
-        if !member.refound {
-            let scaffolds = &mut needed[member.sample];
-            match scaffolds.get_mut(member.scaffold.as_str()) {
-                Some(annotations) => {
-                    annotations.insert(member.annotation.clone());
-                }
-                None => {
-                    scaffolds.insert(
-                        member.scaffold.clone(),
-                        FxSet::from_iter([member.annotation.clone()]),
-                    );
-                }
-            }
-        }
-    }
-    let locations: Vec<_> = input_files
-        .par_iter()
-        .zip(&needed)
-        .map(|(path, needed)| read_locations(path, needed))
-        .collect::<Result<_>>()?;
-    let contig_lengths: Vec<_> = locations
-        .iter()
-        .map(|sample| sample.lengths.clone())
-        .collect();
-    let mut pools = Pools::default();
-    // Interning maps: IDs are assigned in member order, never by map order.
-    let mut dna_ids = FxMap::<String, usize>::default();
-    let mut protein_ids = FxMap::<Vec<u8>, usize>::default();
-    let mut calls = Vec::with_capacity(members.len());
+    let LoadedMembers {
+        mut members,
+        mut dna_pool,
+        scaffold_pool,
+    } = members.expect("members are read when the structure is valid")?;
     // Rustaroo's physical-locus tests require genomic order, not HashSet order.
     // (Stable sorts, as before; the parallel one gives the same order.)
     members.par_sort_by(|a, b| a.id.cmp(&b.id));
-    for member in members {
-        let sample = &locations[member.sample];
-        let contig = *sample.contigs.get(&member.scaffold).with_context(|| {
-            format!(
-                "Missing contig {} for member {}",
-                member.scaffold, member.id
-            )
-        })?;
-        let location = match member.location {
-            Some(location) => location,
-            None => *sample
-                .annotations
-                .get(&(member.scaffold, member.annotation))
-                .with_context(|| format!("Missing GFF location for member {}", member.id))?,
-        };
-        if location.start == 0
-            || location.end < location.start
-            || location.end as usize > sample.lengths[contig as usize]
-        {
-            bail!("Out-of-range reference evidence for member {}", member.id);
-        }
-        let dna = match dna_ids.get(member.dna.as_str()) {
-            Some(&id) => id,
-            None => {
-                let id = pools.dna.len();
-                pools.dna.push(member.dna.clone());
-                dna_ids.insert(member.dna, id);
-                id
+
+    let mut sample_members = vec![Vec::<usize>::new(); input_files.len()];
+    for (index, member) in members.iter().enumerate() {
+        sample_members[member.sample as usize].push(index);
+    }
+
+    // Resolve each sample's GFF locations and immediately drop its annotation
+    // maps so peak RAM stays proportional to active threads rather than N.
+    let per_sample: Vec<
+        Result<(
+            Vec<usize>,
+            Vec<(u32, u32, Location)>,
+            Option<(usize, anyhow::Error)>,
+        )>,
+    > = input_files
+        .par_iter()
+        .zip(&sample_members)
+        .map(|(path, indices)| {
+            let mut needed = NeededAnnotations::default();
+            for &index in indices {
+                let member = &members[index];
+                if !member.refound {
+                    let scaffold = scaffold_pool[member.scaffold as usize].as_str();
+                    needed
+                        .entry(scaffold)
+                        .or_default()
+                        .insert(member.annotation.as_str());
+                }
             }
+            let sample = read_locations(path, &needed)?;
+            drop(needed);
+
+            let mut resolved = Vec::with_capacity(indices.len());
+            let mut first_error: Option<(usize, anyhow::Error)> = None;
+            for &index in indices {
+                let member = &members[index];
+                let scaffold = scaffold_pool[member.scaffold as usize].as_str();
+                let coord = (|| -> Result<(u32, Location)> {
+                    let contig = *sample.contigs.get(scaffold).with_context(|| {
+                        format!("Missing contig {} for member {}", scaffold, member.id)
+                    })?;
+                    let location = match member.location {
+                        Some(location) => location,
+                        None => *sample
+                            .annotations
+                            .get(scaffold)
+                            .and_then(|by_id| by_id.get(member.annotation.as_str()))
+                            .with_context(|| {
+                                format!("Missing GFF location for member {}", member.id)
+                            })?,
+                    };
+                    if location.start == 0
+                        || location.end < location.start
+                        || location.end as usize > sample.lengths[contig as usize]
+                    {
+                        bail!("Out-of-range reference evidence for member {}", member.id);
+                    }
+                    Ok((contig, location))
+                })();
+                match coord {
+                    Ok((contig, location)) => resolved.push((index as u32, contig, location)),
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some((index, err));
+                        }
+                    }
+                }
+            }
+            Ok((sample.lengths, resolved, first_error))
+        })
+        .collect();
+    drop(sample_members);
+    drop(scaffold_pool);
+
+    let mut contig_lengths = Vec::with_capacity(input_files.len());
+    let mut resolved_coords: Vec<(u32, Location)> = vec![
+        (
+            0,
+            Location {
+                start: 0,
+                end: 0,
+                strand: 0,
+            }
+        );
+        members.len()
+    ];
+    let mut earliest_error: Option<(usize, anyhow::Error)> = None;
+    for sample_res in per_sample {
+        let (lengths, resolved, sample_err) = sample_res?;
+        contig_lengths.push(lengths);
+        if let Some((idx, err)) = sample_err {
+            if earliest_error
+                .as_ref()
+                .map_or(true, |(best, _)| idx < *best)
+            {
+                earliest_error = Some((idx, err));
+            }
+        }
+        for (index, contig, location) in resolved {
+            resolved_coords[index as usize] = (contig, location);
+        }
+    }
+    if let Some((_, err)) = earliest_error {
+        return Err(err);
+    }
+
+    let mut pools = Pools::default();
+    // Remap interned DNA IDs in sorted member.id order so pool IDs match
+    // first-appearance interning verbatim without hashing or cloning DNA.
+    let mut dna_remap = vec![u32::MAX; dna_pool.len()];
+    let mut calls = Vec::with_capacity(members.len());
+    for (index, member) in members.into_iter().enumerate() {
+        let (contig, location) = resolved_coords[index];
+        let slot = &mut dna_remap[member.dna as usize];
+        let dna = if *slot != u32::MAX {
+            *slot
+        } else {
+            let id = u32::try_from(pools.dna.len())?;
+            pools.dna.push(std::mem::take(&mut dna_pool[member.dna as usize]));
+            *slot = id;
+            id
         };
         calls.push((
             member.id,
             Call {
-                sample: u32::try_from(member.sample)?,
+                sample: member.sample,
                 contig,
                 start: location.start,
                 end: location.end,
                 strand: location.strand,
-                dna: u32::try_from(dna)?,
+                dna,
                 // Filled in below, once every allele is known.
                 protein: 0,
                 cluster: member.cluster,
@@ -280,12 +351,17 @@ pub fn generate_pan_genome_reference_with(
             },
         ));
     }
+    drop(dna_pool);
+    drop(dna_remap);
+    drop(resolved_coords);
+
     // Protein IDs are assigned in order of each allele's first appearance,
     // which is DNA ID order; translating the alleles in parallel and then
     // interning them in that order gives the same IDs as translating each
     // new allele inside the loop above. (A protein ID never exceeds its DNA
     // ID, so its u32 conversion cannot fail where the DNA one did not.)
     let translated: Vec<Vec<u8>> = pools.dna.par_iter().map(|dna| translate(dna)).collect();
+    let mut protein_ids = FxMap::<Vec<u8>, usize>::default();
     let mut dna_proteins = Vec::with_capacity(translated.len());
     for protein in translated {
         let id = match protein_ids.get(protein.as_slice()) {
@@ -304,7 +380,6 @@ pub fn generate_pan_genome_reference_with(
     }
     calls.par_sort_by_key(|(_, call)| (call.sample, call.contig, call.start, call.end));
     let (member_ids, calls): (Vec<_>, Vec<_>) = calls.into_iter().unzip();
-    drop(dna_ids);
     drop(protein_ids);
     let mut groups = FxMap::<u32, Vec<usize>>::default();
     for (index, call) in calls.iter().enumerate() {
@@ -539,8 +614,37 @@ enum MemberError {
 
 struct MemberChunk {
     members: Vec<(u32, Member)>,
+    dna_pool: Vec<String>,
+    scaffold_pool: Vec<String>,
     lines: usize,
     error: Option<MemberError>,
+}
+
+#[inline]
+fn intern_str(value: &str, pool: &mut Vec<String>, map: &mut FxMap<String, u32>) -> Result<u32> {
+    if let Some(&id) = map.get(value) {
+        return Ok(id);
+    }
+    let id = u32::try_from(pool.len()).context("Reference intern pool overflow")?;
+    let owned = value.to_string();
+    pool.push(owned.clone());
+    map.insert(owned, id);
+    Ok(id)
+}
+
+#[inline]
+fn intern_owned(
+    value: String,
+    pool: &mut Vec<String>,
+    map: &mut FxMap<String, u32>,
+) -> Result<u32> {
+    if let Some(&id) = map.get(value.as_str()) {
+        return Ok(id);
+    }
+    let id = u32::try_from(pool.len()).context("Reference intern pool overflow")?;
+    pool.push(value.clone());
+    map.insert(value, id);
+    Ok(id)
 }
 
 /// Parse one line range of gene_data.csv exactly as the serial loop did,
@@ -554,9 +658,14 @@ fn read_member_chunk(
 ) -> MemberChunk {
     let mut chunk = MemberChunk {
         members: Vec::new(),
+        dna_pool: Vec::new(),
+        scaffold_pool: Vec::new(),
         lines: 0,
         error: None,
     };
+    let mut dna_map = FxMap::<String, u32>::default();
+    let mut scaffold_map = FxMap::<String, u32>::default();
+    let mut upper_buf = Vec::<u8>::new();
     let mut lines = match LineReader::open_range(path, start, end) {
         Ok(lines) => lines,
         Err(error) => {
@@ -591,7 +700,16 @@ fn read_member_chunk(
             return chunk;
         }
         let id = fields[2];
-        match parse_member(&fields, cluster, sample_count) {
+        match parse_member(
+            &fields,
+            cluster,
+            sample_count,
+            &mut upper_buf,
+            &mut chunk.dna_pool,
+            &mut dna_map,
+            &mut chunk.scaffold_pool,
+            &mut scaffold_map,
+        ) {
             Ok(member) => chunk.members.push((slot, member)),
             Err(error) => {
                 chunk.error = Some(MemberError::Plain(error, Some((slot, id.to_string()))));
@@ -603,7 +721,17 @@ fn read_member_chunk(
 }
 
 /// The checks and fields after the duplicate-ID check, in the original order.
-fn parse_member(fields: &[&str; 8], cluster: u32, sample_count: usize) -> Result<Member> {
+#[allow(clippy::too_many_arguments)]
+fn parse_member(
+    fields: &[&str; 8],
+    cluster: u32,
+    sample_count: usize,
+    upper_buf: &mut Vec<u8>,
+    dna_pool: &mut Vec<String>,
+    dna_map: &mut FxMap<String, u32>,
+    scaffold_pool: &mut Vec<String>,
+    scaffold_map: &mut FxMap<String, u32>,
+) -> Result<Member> {
     let id = fields[2];
     let sample: usize = id
         .split('_')
@@ -614,24 +742,29 @@ fn parse_member(fields: &[&str; 8], cluster: u32, sample_count: usize) -> Result
     if sample >= sample_count {
         bail!("Genome ID out of range in reference member {id}");
     }
-    let dna = uppercase_dna(fields[5]);
-    if dna.is_empty() {
+    let sample = u32::try_from(sample)?;
+    uppercase_dna_into_bytes(fields[5], upper_buf);
+    if upper_buf.is_empty() {
         bail!("Empty reference member sequence {id}");
     }
+    let upper_dna = std::str::from_utf8(upper_buf).expect("table output is ASCII");
     let refound = id.contains("refound");
+    let location = if refound {
+        Some(refound_location(fields[7], id)?)
+    } else {
+        None
+    };
+    let dna = intern_str(upper_dna, dna_pool, dna_map)?;
+    let scaffold = intern_str(fields[1], scaffold_pool, scaffold_map)?;
     Ok(Member {
         id: id.into(),
         sample,
         cluster,
-        scaffold: fields[1].into(),
+        scaffold,
         annotation: fields[3].into(),
         dna,
         refound,
-        location: if refound {
-            Some(refound_location(fields[7], id)?)
-        } else {
-            None
-        },
+        location,
     })
 }
 
@@ -642,8 +775,12 @@ fn read_members(
     path: &str,
     families: &FxMap<&str, (u32, u32)>,
     sample_count: usize,
-) -> Result<Vec<Member>> {
+) -> Result<LoadedMembers> {
     let mut members = Vec::with_capacity(families.len());
+    let mut dna_pool = Vec::<String>::new();
+    let mut dna_map = FxMap::<String, u32>::default();
+    let mut scaffold_pool = Vec::<String>::new();
+    let mut scaffold_map = FxMap::<String, u32>::default();
     let mut seen = vec![false; families.len()];
     let mut seen_count = 0usize;
     let mut lines = LineReader::open(path)?;
@@ -662,11 +799,21 @@ fn read_members(
         .collect();
     let mut line_offset = 0usize;
     for chunk in chunks {
-        for (slot, member) in chunk.members {
+        let mut dna_remap = Vec::with_capacity(chunk.dna_pool.len());
+        for seq in chunk.dna_pool {
+            dna_remap.push(intern_owned(seq, &mut dna_pool, &mut dna_map)?);
+        }
+        let mut scaffold_remap = Vec::with_capacity(chunk.scaffold_pool.len());
+        for scaffold in chunk.scaffold_pool {
+            scaffold_remap.push(intern_owned(scaffold, &mut scaffold_pool, &mut scaffold_map)?);
+        }
+        for (slot, mut member) in chunk.members {
             if std::mem::replace(&mut seen[slot as usize], true) {
                 bail!("Duplicate reference member ID {}", member.id);
             }
             seen_count += 1;
+            member.dna = dna_remap[member.dna as usize];
+            member.scaffold = scaffold_remap[member.scaffold as usize];
             members.push(member);
         }
         match chunk.error {
@@ -697,7 +844,11 @@ fn read_members(
             bail!("Missing metadata for reference member {missing}");
         }
     }
-    Ok(members)
+    Ok(LoadedMembers {
+        members,
+        dna_pool,
+        scaffold_pool,
+    })
 }
 
 fn refound_location(description: &str, id: &str) -> Result<Location> {
@@ -730,10 +881,10 @@ fn refound_location(description: &str, id: &str) -> Result<Location> {
     })
 }
 
-fn read_locations(path: &str, needed: &NeededAnnotations) -> Result<SampleLocations> {
+fn read_locations(path: &str, needed: &NeededAnnotations<'_>) -> Result<SampleLocations> {
     let mut contigs = FxMap::default();
     let mut lengths = Vec::<usize>::new();
-    let mut annotations = FxMap::default();
+    let mut annotations: FxMap<String, FxMap<String, Location>> = FxMap::default();
     let mut fasta = false;
     let mut current = None;
     let mut lines = LineReader::open(path)?;
@@ -782,7 +933,6 @@ fn read_locations(path: &str, needed: &NeededAnnotations) -> Result<SampleLocati
             {
                 continue;
             }
-            let key = (fields[0].to_string(), id.to_string());
             let number = current_number;
             let location = Location {
                 start: fields[3]
@@ -793,7 +943,11 @@ fn read_locations(path: &str, needed: &NeededAnnotations) -> Result<SampleLocati
                     .with_context(|| format!("Invalid GFF end in {path}:{}", number + 1))?,
                 strand: if fields[6] == "-" { -1 } else { 1 },
             };
-            if annotations.insert(key, location).is_some() {
+            let by_id = match annotations.get_mut(fields[0]) {
+                Some(by_id) => by_id,
+                None => annotations.entry(fields[0].to_string()).or_default(),
+            };
+            if by_id.insert(id.to_string(), location).is_some() {
                 bail!("Duplicate reference annotation {id} in {path}");
             }
         } else if let Some(header) = line.strip_prefix('>') {

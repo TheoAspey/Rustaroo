@@ -331,7 +331,7 @@ pub fn collapse_families(
     n_cpu: usize,
     quiet: bool,
 ) -> Result<()> {
-    let seqid_to_centroid = graph
+    let seqid_to_centroid: HashMap<String, String> = graph
         .node_weights()
         .flat_map(|node| {
             node.seq_ids
@@ -358,20 +358,37 @@ pub fn collapse_families(
     )
 }
 
-fn node_member_centroids(
+/// Read-only lookup from clustering sequence ID to its CD-HIT centroid ID.
+pub trait CentroidLookup: Sync {
+    fn get_centroid(&self, seq_id: &str) -> Option<&str>;
+}
+
+impl<S: std::hash::BuildHasher + Sync> CentroidLookup for HashMap<String, String, S> {
+    fn get_centroid(&self, seq_id: &str) -> Option<&str> {
+        self.get(seq_id).map(String::as_str)
+    }
+}
+
+impl CentroidLookup for crate::network::CompactCentroidMap {
+    fn get_centroid(&self, seq_id: &str) -> Option<&str> {
+        self.get(seq_id)
+    }
+}
+
+fn node_member_centroids<C: CentroidLookup>(
     graph: &Graph<GeneNode, GeneEdge>,
     node: NodeIndex,
-    seqid_to_centroid: &HashMap<String, String>,
+    seqid_to_centroid: &C,
     index: &FamilyIndex,
 ) -> Result<HashMap<usize, HashSet<usize>>> {
     let mut members = HashMap::<usize, HashSet<usize>>::new();
     for seq_id in &graph[node].seq_ids {
         let member = crate::network::genome_prefix(seq_id).parse::<usize>()?;
         let centroid = if seq_id.contains("refound") {
-            &graph[node].long_centroid_id.1
+            graph[node].long_centroid_id.1.as_str()
         } else {
             seqid_to_centroid
-                .get(seq_id)
+                .get_centroid(seq_id)
                 .ok_or_else(|| anyhow::anyhow!("Missing centroid for sequence {}", seq_id))?
         };
         let centroid_index = index
@@ -383,9 +400,9 @@ fn node_member_centroids(
     Ok(members)
 }
 
-pub fn collapse_families_indexed(
+pub fn collapse_families_indexed<C: CentroidLookup>(
     graph: &mut Graph<GeneNode, GeneEdge>,
-    seqid_to_centroid: &HashMap<String, String>,
+    seqid_to_centroid: &C,
     index: &FamilyIndex,
     depths: &[usize],
     quiet: bool,

@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum CleanMode {
     Strict,
@@ -361,38 +364,36 @@ fn run_rustaroo_pipeline(
         args.threads,
         stage_started.elapsed().as_secs_f64()
     );
+    release_freed_memory();
 
     // Step 2: Run CD-HIT clustering
     log::info!("Step 2: Clustering sequences with CD-HIT...");
     let clustering_started = Instant::now();
     cdhit::check_cdhit_version("cd-hit")?;
 
-    // Combine all protein sequences for clustering
+    // Combine all protein sequences for clustering (DNA FASTA is only needed
+    // starting at Step 5, so its concatenation runs alongside cd-hit below).
     let combined_prot = outdir_path.join("combined_protein_CDS.fasta");
     let mut combined_file = std::fs::File::create(&combined_prot)?;
-    let combined_dna = outdir_path.join("combined_DNA_CDS.fasta");
-    let mut combined_dna_file = std::fs::File::create(&combined_dna)?;
     for i in 0..all_genes.len() {
         let prot_file = outdir_path.join(format!("input_{}.prot.fa", i));
         std::io::copy(&mut std::fs::File::open(prot_file)?, &mut combined_file)?;
-        let dna_file = outdir_path.join(format!("input_{}.dna.fa", i));
-        std::io::copy(&mut std::fs::File::open(dna_file)?, &mut combined_dna_file)?;
     }
     drop(combined_file);
-    drop(combined_dna_file);
 
+    let combined_dna = outdir_path.join("combined_DNA_CDS.fasta");
     let output_file = outdir_path.join("cd-hit_output.fasta");
     let data_file = outdir_path.join("gene_data.csv");
 
     // Run CD-HIT. Work that neither feeds cd-hit nor depends on its result
-    // runs alongside it: assembling gene_data.csv (only read after
-    // clustering), reading the protein-file sequence IDs, and loading the
-    // annotation-ID map from the new gene_data.csv. Their results, including
-    // any error, are consumed exactly where the original computed them.
+    // runs alongside it: assembling combined_DNA_CDS.fasta and gene_data.csv
+    // and loading the compact annotation-ID map from it. Their results,
+    // including any error, are consumed exactly where the original computed
+    // them.
     let stage_started = Instant::now();
     let (cdhit_result, early) = std::thread::scope(|scope| {
         let early = scope.spawn(|| {
-            prepare_alongside_clustering(outdir_path, &data_file, all_genes.len(), &combined_prot)
+            prepare_alongside_clustering(outdir_path, &combined_dna, &data_file, all_genes.len())
         });
         let result = cdhit::run_cdhit(
             combined_prot.to_str().unwrap(),
@@ -424,7 +425,6 @@ fn run_rustaroo_pipeline(
     // where the assembly used to run.
     let EarlyData {
         gene_data_len,
-        seq_ids,
         annotation_ids,
     } = early?;
     let (annotation_lines, mut annotation_ids) = match annotation_ids {
@@ -433,11 +433,11 @@ fn run_rustaroo_pipeline(
     };
 
     let prot_seq_file = combined_prot.to_str().unwrap();
-    let (mut graph, centroid_context, seqid_to_centroid) = network::generate_network_with_ids(
+    let (mut graph, centroid_context, seqid_to_centroid) = network::generate_network_compact(
         cluster_file.to_str().unwrap(),
         data_file.to_str().unwrap(),
+        prot_seq_file,
         false,
-        || seq_ids,
     )?;
 
     log::info!(
@@ -574,6 +574,11 @@ fn run_rustaroo_pipeline(
             refind_started.elapsed().as_secs_f64()
         );
     }
+    // Neither the centroid map nor the protein similarity index is used after
+    // family collapse; release both before alignments and output generation.
+    drop(seqid_to_centroid);
+    drop(protein_index);
+    release_freed_memory();
 
     // Step 6: Generate alignments
     if !args.skip_core_aln {
@@ -612,46 +617,37 @@ fn run_rustaroo_pipeline(
     }
 
     let data_path = data_file.to_str().unwrap();
-    // The reference's member index and gene_data.csv metadata do not depend
-    // on the family names, so they are read while the presence/absence
-    // output (which assigns the names) is generated. Errors are reported in
-    // the original order: presence/absence first, then the reference's.
-    let (family_names, reference_preload) = rayon::join(
-        || -> Result<_> {
-            // Same as load_annotation_ids on the final gene_data.csv: the map
-            // of its initial contents, extended with any lines refinding appended.
-            let orig_ids = match refind_ids {
-                Some(ids) => {
-                    find_missing::load_annotation_ids_from(
-                        data_path,
-                        ids,
-                        gene_data_len,
-                        annotation_lines,
-                    )?
-                    .0
-                }
-                None => annotation_ids
-                    .take()
-                    .expect("annotation IDs are consumed only by refinding")?,
-            };
+    // Generate presence/absence output first and immediately drop `orig_ids`
+    // before preloading reference members so the two maps never overlap in RAM.
+    let family_names = {
+        // Same as load_annotation_ids on the final gene_data.csv: the map
+        // of its initial contents, extended with any lines refinding appended.
+        let orig_ids = match refind_ids {
+            Some(ids) => {
+                find_missing::load_annotation_ids_from(
+                    data_path,
+                    ids,
+                    gene_data_len,
+                    annotation_lines,
+                )?
+                .0
+            }
+            None => annotation_ids
+                .take()
+                .expect("annotation IDs are consumed only by refinding")?,
+        };
 
-            // Generate presence/absence matrix
-            output::generate_roary_gene_presence_absence(
-                &graph,
-                &mems_to_isolates,
-                &orig_ids,
-                &outdir,
-            )
-        },
-        || output::preload_reference(&graph, data_path, rustaroo_args.input_files.len()),
-    );
-    let family_names = family_names?;
+        output::generate_roary_gene_presence_absence(&graph, &mems_to_isolates, &orig_ids, &outdir)?
+    };
+    release_freed_memory();
     timings.push(("Presence/absence output", stage_started.elapsed()));
 
     // Generate pan-genome reference (and, alongside it, the graph files,
     // which are independent outputs)
     let reference = || -> Result<std::time::Duration> {
         let stage_started = Instant::now();
+        let reference_preload =
+            output::preload_reference(&graph, data_path, rustaroo_args.input_files.len());
         output::generate_pan_genome_reference_with(
             reference_preload,
             &graph,
@@ -716,21 +712,26 @@ fn run_rustaroo_pipeline(
 struct EarlyData {
     /// Length of gene_data.csv as first written (before refinding appends).
     gene_data_len: u64,
-    seq_ids: Result<Vec<String>>,
     /// `load_annotation_ids` of the initial gene_data.csv, with its line count.
     annotation_ids: Result<(find_missing::AnnotationIds, usize)>,
 }
 
-/// Assemble gene_data.csv (as the network step used to), then read what the
-/// later steps would read from it and from the protein file. Errors from
-/// the assembly are returned; errors from the reads are kept for the steps
-/// that would have hit them.
+/// Assemble combined_DNA_CDS.fasta and gene_data.csv, then read the
+/// annotation-ID map from gene_data.csv. Errors from assembly are returned;
+/// errors from the read are kept for the step that would have hit them.
 fn prepare_alongside_clustering(
     outdir_path: &Path,
+    combined_dna: &Path,
     data_file: &Path,
     genome_count: usize,
-    combined_prot: &Path,
 ) -> Result<EarlyData> {
+    let mut combined_dna_file = std::fs::File::create(combined_dna)?;
+    for i in 0..genome_count {
+        let dna_file = outdir_path.join(format!("input_{}.dna.fa", i));
+        std::io::copy(&mut std::fs::File::open(dna_file)?, &mut combined_dna_file)?;
+    }
+    drop(combined_dna_file);
+
     let mut data_csv = std::io::BufWriter::new(std::fs::File::create(data_file)?);
     writeln!(
         data_csv,
@@ -749,7 +750,6 @@ fn prepare_alongside_clustering(
         .map_err(|error| error.into_error())?
         .metadata()?
         .len();
-    let seq_ids = network::load_sequence_ids(combined_prot.to_str().unwrap());
     let annotation_ids = find_missing::load_annotation_ids_from(
         data_file.to_str().unwrap(),
         Default::default(),
@@ -758,7 +758,6 @@ fn prepare_alongside_clustering(
     );
     Ok(EarlyData {
         gene_data_len,
-        seq_ids,
         annotation_ids,
     })
 }

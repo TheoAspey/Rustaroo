@@ -1,6 +1,6 @@
 [package]
 name = "rustaroo"
-version = "1.1.7"
+version = "1.1.8"
 authors = ["Gerry Tonkin-Hill, Neil MacAlistair, Chris Ruis and Aaron Weimann (Rust port)"]
 edition = "2021"
 license = "MIT"
@@ -52,6 +52,7 @@ rand = "0.8"
 # External tool integration
 which = "4.4"
 sha2 = "0.10"
+mimalloc = { version = "0.1", default-features = false }
 
 [profile.release]
 # Whole-program optimisation; does not change floating-point semantics or output.

@@ -107,22 +107,29 @@ pub fn find_missing_with_ids(
     };
 
     let search_started = Instant::now();
+    let filter_ctx = ConflictFilterContext::new(graph, options.creation_order_ties);
+    let parallel_inner = gff_files.len() < rayon::current_num_threads().saturating_mul(2);
     let cache = RefindCache::new(ALIGNMENT_CACHE_BUDGET);
     let hits: Result<Vec<_>> = gff_files
         .par_iter()
         .enumerate()
-        .map(|(member, file)| match search_list.get(&member) {
-            Some(searches) => search_gff_file(
-                file,
-                searches,
-                &merged_sequences,
-                member,
-                options,
-                Some(&progress),
-                &cache,
-            )
-            .with_context(|| format!("Missing-gene search failed for {file}")),
-            None => Ok(GenomeHits::default()),
+        .map_init(SearchScratch::default, |scratch, (member, file)| {
+            match search_list.get(&member) {
+                Some(searches) => search_gff_file_impl(
+                    file,
+                    searches,
+                    &merged_sequences,
+                    member,
+                    options,
+                    Some(&progress),
+                    &cache,
+                    parallel_inner,
+                    Some((graph, &filter_ctx)),
+                    scratch,
+                )
+                .with_context(|| format!("Missing-gene search failed for {file}")),
+                None => Ok(GenomeHits::default()),
+            }
         })
         .collect();
     let mut genome_hits = match hits {
@@ -146,14 +153,11 @@ pub fn find_missing_with_ids(
     progress.finish_with_message("searches complete");
     drop(search_list);
     drop(merged_sequences);
+    drop(filter_ctx);
+    crate::release_freed_memory();
 
     let stage_started = Instant::now();
-    filter_conflicts(
-        graph,
-        &mut genome_hits,
-        options.remove_by_consensus,
-        options.creation_order_ties,
-    )?;
+    apply_precomputed_conflicts(graph, &mut genome_hits, options.remove_by_consensus)?;
     let filtering_elapsed = stage_started.elapsed();
 
     let stage_started = Instant::now();
@@ -275,13 +279,85 @@ struct ConflictLocation {
 #[derive(Default)]
 struct GenomeSearch<'a> {
     searches: Vec<GeneSearch<'a>>,
-    conflicts: BTreeSet<(NodeIndex, &'a str)>,
+    conflicts: Vec<(NodeIndex, &'a str)>,
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
 struct GenomeHits {
     hits: Vec<(NodeIndex, SearchHit)>,
     locations: BTreeMap<NodeIndex, ConflictLocation>,
+    rejected_members: Vec<NodeIndex>,
+}
+
+/// Deduplicated DNA sequence table for merged families keyed by `(member, node)`.
+///
+/// Almost all isolates share identical alleles within a merged family; interning
+/// each unique DNA sequence once avoids storing millions of duplicate `String`s.
+#[derive(Default)]
+struct MergedSequences {
+    dna_pool: Vec<String>,
+    by_member: Vec<Vec<(NodeIndex, u32)>>,
+}
+
+impl MergedSequences {
+    #[inline]
+    fn get(&self, member: usize, node: NodeIndex) -> Option<&str> {
+        let entries = self.by_member.get(member)?;
+        let idx = entries
+            .binary_search_by_key(&node.index(), |(n, _)| n.index())
+            .ok()?;
+        Some(self.dna_pool[entries[idx].1 as usize].as_str())
+    }
+
+    #[cfg(test)]
+    fn from_map(map: HashMap<(usize, NodeIndex), String>) -> Self {
+        let mut dna_pool = Vec::new();
+        let mut by_member: Vec<Vec<(NodeIndex, u32)>> = Vec::new();
+        for ((member, node), seq) in map {
+            if member >= by_member.len() {
+                by_member.resize_with(member + 1, Vec::new);
+            }
+            let id = dna_pool.len() as u32;
+            dna_pool.push(seq);
+            by_member[member].push((node, id));
+        }
+        for entries in &mut by_member {
+            entries.sort_unstable_by_key(|(n, _)| n.index());
+        }
+        Self {
+            dna_pool,
+            by_member,
+        }
+    }
+}
+
+/// Pre-refinding priority order and maximum family length for per-genome
+/// conflict filtering. Both are invariant while removing rejected members.
+struct ConflictFilterContext {
+    rank: Vec<usize>,
+    max_length: Vec<Option<usize>>,
+}
+
+impl ConflictFilterContext {
+    fn new(graph: &Graph<GeneNode, GeneEdge>, creation_order_ties: bool) -> Self {
+        let bound = petgraph::visit::NodeIndexable::node_bound(graph);
+        let mut priority: Vec<_> = graph.node_indices().collect();
+        priority.sort_by_key(|&node| {
+            let tie = if creation_order_ties {
+                graph[node].creation_order
+            } else {
+                node.index()
+            };
+            std::cmp::Reverse((graph[node].size, tie, node.index()))
+        });
+        let mut rank = vec![usize::MAX; bound];
+        let mut max_length = vec![None; bound];
+        for (r, node) in priority.into_iter().enumerate() {
+            rank[node.index()] = r;
+            max_length[node.index()] = graph[node].lengths.iter().copied().max();
+        }
+        Self { rank, max_length }
+    }
 }
 
 struct GeneSearch<'a> {
@@ -509,7 +585,6 @@ impl AlignmentCache {
         target: &str,
         align: impl FnOnce() -> Option<RefindAlignment>,
     ) -> Option<RefindAlignment> {
-        debug_assert!(target.len().saturating_add(ALIGNMENT_ENTRY_OVERHEAD) <= self.shard_budget);
         let shard = &self.shards[key as usize % self.shards.len()];
         {
             let mut state = shard.lock();
@@ -525,13 +600,17 @@ impl AlignmentCache {
 
         let result = align();
         let stored = PackedWindow::new(target);
+        let charge = stored
+            .stored_bytes()
+            .saturating_add(ALIGNMENT_ENTRY_OVERHEAD);
+        debug_assert!(charge <= self.shard_budget);
+        if charge > self.shard_budget {
+            return result;
+        }
         let mut state = shard.lock();
         // A concurrent miss may already have populated the slot. Collisions
         // also leave the existing entry alone; neither case changes the result.
         if !state.windows.contains_key(&key) {
-            let charge = stored
-                .stored_bytes()
-                .saturating_add(ALIGNMENT_ENTRY_OVERHEAD);
             while state.charged_bytes > self.shard_budget - charge {
                 let oldest = state.fifo.pop_front().expect("charged cache is not empty");
                 let evicted = state.windows.remove(&oldest).expect("FIFO key is cached");
@@ -570,14 +649,42 @@ struct SearchScratch {
     padded: String,
 }
 
+#[cfg(test)]
 fn search_gff_file(
     gff_file: &str,
     search: &GenomeSearch<'_>,
-    merged_sequences: &HashMap<(usize, NodeIndex), String>,
+    merged_sequences: &MergedSequences,
     member: usize,
     options: &RefindOptions,
     progress: Option<&ProgressBar>,
     cache: &RefindCache,
+) -> Result<GenomeHits> {
+    search_gff_file_impl(
+        gff_file,
+        search,
+        merged_sequences,
+        member,
+        options,
+        progress,
+        cache,
+        true,
+        None,
+        &mut SearchScratch::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_gff_file_impl(
+    gff_file: &str,
+    search: &GenomeSearch<'_>,
+    merged_sequences: &MergedSequences,
+    member: usize,
+    options: &RefindOptions,
+    progress: Option<&ProgressBar>,
+    cache: &RefindCache,
+    parallel_inner: bool,
+    filter: Option<(&Graph<GeneNode, GeneEdge>, &ConflictFilterContext)>,
+    scratch: &mut SearchScratch,
 ) -> Result<GenomeHits> {
     let content = std::fs::read_to_string(gff_file)?;
     let parts: Vec<&str> = content.split("##FASTA").collect();
@@ -586,10 +693,29 @@ fn search_gff_file(
         anyhow::bail!("Expected one ##FASTA section when searching {}", gff_file);
     }
 
-    // Parse FASTA sequences
-    let mut contigs = HashMap::new();
+    // Parse FASTA sequences into compact u32-indexed contig tables.
+    let mut contig_names: Vec<String> = Vec::new();
+    let mut contig_seqs: Vec<String> = Vec::new();
+    let mut contig_name_to_idx: crate::reference::fxhash::HashMap<String, u32> = Default::default();
     let mut current_id = String::new();
     let mut current_seq = String::new();
+
+    let push_contig = |id: String,
+                       seq: String,
+                       contig_names: &mut Vec<String>,
+                       contig_seqs: &mut Vec<String>,
+                       contig_name_to_idx: &mut crate::reference::fxhash::HashMap<String, u32>|
+     -> Result<()> {
+        if let Some(&idx) = contig_name_to_idx.get(&id) {
+            contig_seqs[idx as usize] = seq;
+        } else {
+            let idx = u32::try_from(contig_names.len()).context("Too many contigs in GFF")?;
+            contig_name_to_idx.insert(id.clone(), idx);
+            contig_names.push(id);
+            contig_seqs.push(seq);
+        }
+        Ok(())
+    };
 
     for line in parts[1].lines() {
         let line = line.trim();
@@ -598,10 +724,13 @@ fn search_gff_file(
         }
         if line.starts_with('>') {
             if !current_id.is_empty() {
-                contigs.insert(
+                push_contig(
                     std::mem::take(&mut current_id),
                     std::mem::take(&mut current_seq),
-                );
+                    &mut contig_names,
+                    &mut contig_seqs,
+                    &mut contig_name_to_idx,
+                )?;
             }
             current_id = line[1..]
                 .split_whitespace()
@@ -614,17 +743,17 @@ fn search_gff_file(
         }
     }
     if !current_id.is_empty() {
-        contigs.insert(current_id, current_seq);
+        push_contig(
+            current_id,
+            current_seq,
+            &mut contig_names,
+            &mut contig_seqs,
+            &mut contig_name_to_idx,
+        )?;
     }
 
-    let contigs: HashMap<_, _> = contigs
-        .into_iter()
-        .map(|(id, sequence)| {
-            let reverse = reverse_complement(&sequence);
-            (id, (sequence, reverse))
-        })
-        .collect();
-    let mut annotations = HashMap::new();
+    let mut annotations: crate::reference::fxhash::HashMap<String, (u32, usize, usize)> =
+        Default::default();
     for line in parts[0]
         .lines()
         .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
@@ -642,44 +771,76 @@ fn search_gff_file(
             .context("Missing CDS annotation ID in missing-gene search")?;
         let start: usize = fields[3].parse().context("Invalid GFF start coordinate")?;
         let end: usize = fields[4].parse().context("Invalid GFF end coordinate")?;
-        let (sequence, _) = contigs
+        let &contig_idx = contig_name_to_idx
             .get(fields[0])
             .with_context(|| format!("Missing contig {} in {}", fields[0], gff_file))?;
+        let sequence_len = contig_seqs[contig_idx as usize].len();
         // The initial reader already left an origin-spanning CDS out of the
         // pangenome. This second pass must do the same, or the search aborts
         // on a gene it will never use as an anchor.
-        if end > sequence.len() {
+        if end > sequence_len {
             log::warn!(
                 "Skipping CDS {} on {} at {}..{}: end is past the contig ({} bp)",
                 id,
                 fields[0],
                 start,
                 end,
-                sequence.len()
+                sequence_len
             );
             continue;
         }
         if start == 0 || end < start {
             anyhow::bail!("Out-of-range GFF coordinates for annotation {}", id);
         }
-        if annotations.insert(id, (fields[0], start, end)).is_some() {
+        if annotations
+            .insert(id.to_string(), (contig_idx, start, end))
+            .is_some()
+        {
             anyhow::bail!("Duplicate GFF annotation ID {}", id);
         }
     }
-    let mut result = GenomeHits::default();
 
-    for &(_, anchor) in &search.conflicts {
-        annotations
+    // Release the raw GFF file text before allocating reverse-complement contigs.
+    drop(content);
+    drop(contig_name_to_idx);
+
+    let mut needs_rc = vec![false; contig_seqs.len()];
+    for &(node, anchor) in &search.conflicts {
+        let &(contig_idx, _, _) = annotations
             .get(anchor)
             .with_context(|| format!("Missing conflict annotation {} in {}", anchor, gff_file))?;
+        if merged_sequences.get(member, node).is_some() {
+            needs_rc[contig_idx as usize] = true;
+        }
     }
-    let conflicts: Vec<_> = search.conflicts.iter().collect();
-    let locations: Vec<_> = conflicts
-        .into_par_iter()
-        .map_init(SearchScratch::default, |scratch, (node, anchor)| {
-            let &(contig_id, start, end) = &annotations[*anchor];
-            let location = if let Some(sequence) = merged_sequences.get(&(member, *node)) {
-                let (contig, reverse) = &contigs[contig_id];
+    for gene_search in &search.searches {
+        for &anchor in &gene_search.anchors {
+            let &(contig_idx, _, _) = annotations.get(anchor).with_context(|| {
+                format!("Missing neighbor annotation {} in {}", anchor, gff_file)
+            })?;
+            needs_rc[contig_idx as usize] = true;
+        }
+    }
+
+    let rc_contigs: Vec<String> = contig_seqs
+        .iter()
+        .enumerate()
+        .map(|(i, seq)| {
+            if needs_rc[i] {
+                reverse_complement(seq)
+            } else {
+                String::new()
+            }
+        })
+        .collect();
+
+    let resolve_conflict =
+        |scratch: &mut SearchScratch, node: NodeIndex, anchor: &str| -> (NodeIndex, u32, usize, usize) {
+            let &(contig_idx, start, end) = &annotations[anchor];
+            let (loc_start, loc_end) = if let Some(sequence) = merged_sequences.get(member, node) {
+                let contig = &contig_seqs[contig_idx as usize];
+                let reverse = &rc_contigs[contig_idx as usize];
+                let contig_id = &contig_names[contig_idx as usize];
                 let offset = start.saturating_sub(options.search_radius);
                 let window_end = end.saturating_add(options.search_radius).min(contig.len());
                 let min_match = (end - start) as f64 / sequence.len() as f64;
@@ -699,119 +860,174 @@ fn search_gff_file(
                     )
                 });
                 if let Some(found) = found {
-                    ConflictLocation {
-                        contig: found.contig,
-                        start: found.start,
-                        end: found.end,
-                    }
+                    (found.start, found.end)
                 } else {
-                    ConflictLocation {
-                        contig: contig_id.to_string(),
-                        start: offset,
-                        end: offset,
-                    }
+                    (offset, offset)
                 }
             } else {
-                ConflictLocation {
-                    contig: contig_id.to_string(),
-                    start: start - 1,
-                    end,
-                }
+                (start - 1, end)
             };
             if let Some(progress) = progress {
                 progress.inc(1);
             }
-            (*node, location)
-        })
-        .collect();
-    for (node, location) in locations {
-        result.locations.insert(node, location);
-    }
+            (node, contig_idx, loc_start, loc_end)
+        };
 
-    for gene_search in &search.searches {
-        for &anchor in &gene_search.anchors {
-            annotations.get(anchor).with_context(|| {
-                format!("Missing neighbor annotation {} in {}", anchor, gff_file)
-            })?;
+    let mut locations: crate::reference::fxhash::HashMap<NodeIndex, (u32, usize, usize)> =
+        crate::reference::fxhash::HashMap::with_capacity_and_hasher(
+            search.conflicts.len(),
+            Default::default(),
+        );
+    if parallel_inner {
+        let resolved: Vec<_> = search
+            .conflicts
+            .par_iter()
+            .map_init(SearchScratch::default, |scratch, &(node, anchor)| {
+                resolve_conflict(scratch, node, anchor)
+            })
+            .collect();
+        for (node, contig_idx, start, end) in resolved {
+            locations.insert(node, (contig_idx, start, end));
+        }
+    } else {
+        for &(node, anchor) in &search.conflicts {
+            let (node, contig_idx, start, end) = resolve_conflict(scratch, node, anchor);
+            locations.insert(node, (contig_idx, start, end));
         }
     }
 
-    let searched: Vec<_> = search
-        .searches
-        .par_iter()
-        .map_init(SearchScratch::default, |scratch, gene_search| {
-            let mut best_hit: Option<SearchHit> = None;
-            let mut best_score = 0.0;
-            let matcher = cache.get(gene_search.sequence);
-            let mut windows = HashMap::with_capacity(gene_search.anchors.len());
+    let resolve_search = |scratch: &mut SearchScratch,
+                          gene_search: &GeneSearch<'_>|
+     -> Option<(NodeIndex, u32, SearchHit)> {
+        let mut best_hit: Option<(u32, SearchHit)> = None;
+        let mut best_score = 0.0;
+        let matcher = cache.get(gene_search.sequence);
+        let mut windows = HashMap::with_capacity(gene_search.anchors.len());
 
-            for &anchor in &gene_search.anchors {
-                let &(contig_id, start, end) = &annotations[anchor];
-                let (contig_seq, rc_contig) = &contigs[contig_id];
-                let offset = start.saturating_sub(options.search_radius);
-                let window_end = end
-                    .saturating_add(options.search_radius)
-                    .min(contig_seq.len());
-                let found = windows
-                    .entry((contig_id, offset, window_end))
-                    .or_insert_with(|| {
-                        matcher.as_ref().and_then(|matcher| {
-                            search_prepared(
-                                gene_search.sequence,
-                                matcher,
-                                contig_seq,
-                                rc_contig,
-                                offset,
-                                window_end,
-                                options.prop_match,
-                                options.pairwise_id_thresh,
-                                contig_id,
-                                &cache.alignments,
-                                scratch,
-                            )
-                        })
-                    });
-                if let Some(hit) = found {
-                    if hit.sequence.is_empty() {
-                        continue;
-                    }
-                    let score = hit.sequence.len() as f64;
-                    if score > best_score {
-                        best_score = score;
-                        best_hit = Some(hit.clone());
-                    }
+        for &anchor in &gene_search.anchors {
+            let &(contig_idx, start, end) = &annotations[anchor];
+            let contig_seq = &contig_seqs[contig_idx as usize];
+            let rc_contig = &rc_contigs[contig_idx as usize];
+            let contig_id = &contig_names[contig_idx as usize];
+            let offset = start.saturating_sub(options.search_radius);
+            let window_end = end
+                .saturating_add(options.search_radius)
+                .min(contig_seq.len());
+            let found = windows
+                .entry((contig_idx, offset, window_end))
+                .or_insert_with(|| {
+                    matcher.as_ref().and_then(|matcher| {
+                        search_prepared(
+                            gene_search.sequence,
+                            matcher,
+                            contig_seq,
+                            rc_contig,
+                            offset,
+                            window_end,
+                            options.prop_match,
+                            options.pairwise_id_thresh,
+                            contig_id,
+                            &cache.alignments,
+                            scratch,
+                        )
+                    })
+                });
+            if let Some(hit) = found {
+                if hit.sequence.is_empty() {
+                    continue;
+                }
+                let score = hit.sequence.len() as f64;
+                if score > best_score {
+                    best_score = score;
+                    best_hit = Some((contig_idx, hit.clone()));
                 }
             }
+        }
 
-            let found = best_hit
-                .filter(|hit| {
-                    !options.only_valid_genes
-                        || crate::validation::is_valid_gene(
-                            &hit.sequence,
-                            &translate_refound(gene_search.sequence),
-                        )
-                })
-                .map(|hit| (gene_search.node, hit));
-            if let Some(progress) = progress {
-                progress.inc(1);
-            }
-            found
-        })
-        .collect();
+        let found = best_hit
+            .filter(|(_, hit)| {
+                !options.only_valid_genes
+                    || crate::validation::is_valid_gene(
+                        &hit.sequence,
+                        &translate_refound(gene_search.sequence),
+                    )
+            })
+            .map(|(contig_idx, hit)| (gene_search.node, contig_idx, hit));
+        if let Some(progress) = progress {
+            progress.inc(1);
+        }
+        found
+    };
 
-    for (node, hit) in searched.into_iter().flatten() {
-        result.locations.insert(
-            node,
-            ConflictLocation {
-                contig: hit.contig.clone(),
-                start: hit.start,
-                end: hit.end,
-            },
-        );
-        result.hits.push((node, hit));
+    let searched: Vec<_> = if parallel_inner {
+        search
+            .searches
+            .par_iter()
+            .map_init(SearchScratch::default, |scratch, gene_search| {
+                resolve_search(scratch, gene_search)
+            })
+            .flatten()
+            .collect()
+    } else {
+        search
+            .searches
+            .iter()
+            .filter_map(|gene_search| resolve_search(scratch, gene_search))
+            .collect()
+    };
+
+    let mut hits = Vec::with_capacity(searched.len());
+    for (node, contig_idx, hit) in searched {
+        locations.insert(node, (contig_idx, hit.start, hit.end));
+        hits.push((node, hit));
     }
 
-    Ok(result)
+    if let Some((graph, filter_ctx)) = filter {
+        let mut nodes: Vec<NodeIndex> = locations.keys().copied().collect();
+        nodes.sort_by_key(|node| filter_ctx.rank[node.index()]);
+        let mut coverage: crate::reference::fxhash::HashMap<u32, Coverage> = Default::default();
+        let mut rejected = HashSet::new();
+        let mut rejected_members = Vec::new();
+        for node in nodes {
+            let (contig_idx, start, end) = locations[&node];
+            let max_length = filter_ctx.max_length[node.index()]
+                .with_context(|| format!("Missing lengths for family {}", node.index()))?;
+            let occupied = coverage.entry(contig_idx).or_default();
+            if occupied.overlap(start, end) * 2 >= max_length {
+                if graph[node].members.contains(&member) {
+                    rejected_members.push(node);
+                }
+                rejected.insert(node);
+            } else {
+                occupied.insert(start, end);
+            }
+        }
+        hits.retain(|(node, _)| !rejected.contains(node));
+        Ok(GenomeHits {
+            hits,
+            locations: BTreeMap::new(),
+            rejected_members,
+        })
+    } else {
+        let locations = locations
+            .into_iter()
+            .map(|(node, (contig_idx, start, end))| {
+                (
+                    node,
+                    ConflictLocation {
+                        contig: contig_names[contig_idx as usize].clone(),
+                        start,
+                        end,
+                    },
+                )
+            })
+            .collect();
+        Ok(GenomeHits {
+            hits,
+            locations,
+            rejected_members: Vec::new(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -952,11 +1168,113 @@ fn pad_target(padded: &mut String, target: &str, padding: usize) {
     padded.extend(std::iter::repeat('E').take(padding));
 }
 
-/// Clustering identifier -> original annotation identifier.
+/// Compact clustering identifier -> original annotation identifier map.
 ///
-/// Only ever queried with `get`, never iterated, so the fixed hasher cannot
-/// affect any output (the original's `RandomState` order was random anyway).
-pub type AnnotationIds = crate::reference::fxhash::HashMap<String, String>;
+/// Stores annotation strings in a single contiguous byte arena and packs
+/// canonical `genome_scaffold_gene` keys into `(u32, u32, u32)` to avoid
+/// per-entry heap `String` allocations. Only ever queried with `get`, never
+/// iterated, so the fixed hasher cannot affect any output.
+#[derive(Default, Debug)]
+pub struct AnnotationIds {
+    arena: Vec<u8>,
+    packed: crate::reference::fxhash::HashMap<(u32, u32, u32), u64>,
+    other: crate::reference::fxhash::HashMap<String, u64>,
+    overflow: HashMap<String, String>,
+}
+
+impl AnnotationIds {
+    const LEN_MASK: u64 = 0xFFFF;
+    const MAX_ARENA_LEN: usize = u16::MAX as usize;
+    const MAX_ARENA_OFFSET: u64 = (1u64 << 48) - 1;
+
+    pub fn insert(&mut self, key: &str, value: &str) {
+        let len = value.len();
+        let offset = self.arena.len() as u64;
+        if len <= Self::MAX_ARENA_LEN && offset <= Self::MAX_ARENA_OFFSET {
+            self.arena.extend_from_slice(value.as_bytes());
+            let span = (offset << 16) | (len as u64);
+            if !self.overflow.is_empty() {
+                self.overflow.remove(key);
+            }
+            if let Some(packed_key) = crate::network::parse_packed_seq_id(key) {
+                self.packed.insert(packed_key, span);
+            } else {
+                self.other.insert(key.to_string(), span);
+            }
+        } else {
+            if let Some(packed_key) = crate::network::parse_packed_seq_id(key) {
+                self.packed.remove(&packed_key);
+            } else {
+                self.other.remove(key);
+            }
+            self.overflow.insert(key.to_string(), value.to_string());
+        }
+    }
+
+    #[inline]
+    fn decode(&self, span: u64) -> &str {
+        let offset = (span >> 16) as usize;
+        let len = (span & Self::LEN_MASK) as usize;
+        std::str::from_utf8(&self.arena[offset..offset + len])
+            .expect("arena stores valid UTF-8 strings")
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        if let Some(packed_key) = crate::network::parse_packed_seq_id(key) {
+            if let Some(&span) = self.packed.get(&packed_key) {
+                return Some(self.decode(span));
+            }
+        } else if let Some(&span) = self.other.get(key) {
+            return Some(self.decode(span));
+        }
+        if !self.overflow.is_empty() {
+            return self.overflow.get(key).map(String::as_str);
+        }
+        None
+    }
+
+    pub fn len(&self) -> usize {
+        self.packed.len() + self.other.len() + self.overflow.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl std::ops::Index<&str> for AnnotationIds {
+    type Output = str;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        self.get(key).expect("no entry found for key")
+    }
+}
+
+impl PartialEq for AnnotationIds {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len()
+            || self.packed.len() != other.packed.len()
+            || self.other.len() != other.other.len()
+            || self.overflow != other.overflow
+        {
+            return false;
+        }
+        self.packed.iter().all(|(k, &span)| {
+            other
+                .packed
+                .get(k)
+                .is_some_and(|&ospan| self.decode(span) == other.decode(ospan))
+        }) && self.other.iter().all(|(k, &span)| {
+            other
+                .other
+                .get(k)
+                .is_some_and(|&ospan| self.decode(span) == other.decode(ospan))
+        })
+    }
+}
+
+impl Eq for AnnotationIds {}
 
 /// Map clustering identifiers to original annotation identifiers.
 pub fn load_annotation_ids(gene_data_file: &str) -> Result<AnnotationIds> {
@@ -1002,16 +1320,16 @@ pub fn load_annotation_ids_from(
                 i + 1
             )
         })?;
-        id_to_gff.insert(id.to_string(), annotation.to_string());
+        id_to_gff.insert(id, annotation);
         i += 1;
     }
 
     Ok((id_to_gff, i))
 }
 
-fn build_search_list<'a, S: BuildHasher>(
+fn build_search_list<'a, M: crate::output::StringLookup>(
     graph: &'a Graph<GeneNode, GeneEdge>,
-    id_to_gff: &'a HashMap<String, String, S>,
+    id_to_gff: &'a M,
 ) -> Result<HashMap<usize, GenomeSearch<'a>>> {
     let mut search_list: HashMap<usize, GenomeSearch<'a>> = HashMap::new();
     let mut seen = HashMap::new();
@@ -1052,15 +1370,15 @@ fn build_search_list<'a, S: BuildHasher>(
                         .next()
                         .and_then(|s| s.parse::<usize>().ok())
                         .with_context(|| format!("Invalid genome ID in sequence {}", seq_id))?;
-                    let gff_id = id_to_gff.get(seq_id).with_context(|| {
+                    let gff_id = id_to_gff.get_str(seq_id).with_context(|| {
                         format!("Missing original annotation ID for {}", seq_id)
                     })?;
                     search_list
                         .entry(member)
                         .or_default()
                         .conflicts
-                        .insert((neighbor_idx, gff_id.as_str()));
-                    ids.push((member, gff_id.as_str()));
+                        .push((neighbor_idx, gff_id));
+                    ids.push((member, gff_id));
                 }
                 *slot = Some(ids);
             }
@@ -1084,28 +1402,47 @@ fn build_search_list<'a, S: BuildHasher>(
         }
     }
 
+    for genome in search_list.values_mut() {
+        genome.conflicts.sort_unstable();
+        genome.conflicts.dedup();
+    }
+
     Ok(search_list)
 }
 
 fn load_merged_sequences(
     graph: &Graph<GeneNode, GeneEdge>,
     gene_data_file: &str,
-) -> Result<HashMap<(usize, NodeIndex), String>> {
-    let mut merged_ids = HashMap::new();
+) -> Result<MergedSequences> {
+    let mut packed_ids: crate::reference::fxhash::HashMap<(u32, u32, u32), (NodeIndex, bool)> =
+        Default::default();
+    let mut other_ids: crate::reference::fxhash::HashMap<&str, (NodeIndex, bool)> =
+        Default::default();
     for node in graph.node_indices() {
         if graph[node].centroid.len() > 1 || graph[node].merged_dna {
             for id in &graph[node].seq_ids {
-                if merged_ids.insert(id.as_str(), node).is_some() {
+                let duplicate = if let Some(key) = crate::network::parse_packed_seq_id(id) {
+                    packed_ids.insert(key, (node, false)).is_some()
+                } else {
+                    other_ids.insert(id.as_str(), (node, false)).is_some()
+                };
+                if duplicate {
                     anyhow::bail!("Sequence {} belongs to multiple merged nodes", id);
                 }
             }
         }
     }
-    if merged_ids.is_empty() {
-        return Ok(HashMap::new());
+    let total_merged = packed_ids.len() + other_ids.len();
+    if total_merged == 0 {
+        return Ok(MergedSequences::default());
     }
-    let mut sequences = HashMap::new();
-    let mut found = HashSet::new();
+
+    let mut dna_index: crate::reference::fxhash::HashMap<String, u32> = Default::default();
+    let mut entries: crate::reference::fxhash::HashMap<(usize, NodeIndex), u32> =
+        Default::default();
+    let mut max_member = 0usize;
+    let mut found_count = 0usize;
+
     let mut lines = LineReader::open(gene_data_file)?;
     let mut line_number = 0usize;
     while let Some(line) = lines.next_line() {
@@ -1119,32 +1456,83 @@ fn load_merged_sequences(
         if fields.len() < 6 {
             anyhow::bail!("Invalid gene metadata at line {}", line_number + 1);
         }
-        let Some(&node) = merged_ids.get(fields[2]) else {
+        let slot = if let Some(key) = crate::network::parse_packed_seq_id(fields[2]) {
+            packed_ids.get_mut(&key)
+        } else {
+            other_ids.get_mut(fields[2])
+        };
+        let Some((node, seen)) = slot else {
             continue;
         };
-        if !found.insert(fields[2].to_string()) {
+        if *seen {
             anyhow::bail!("Duplicate gene metadata for {}", fields[2]);
         }
+        *seen = true;
+        found_count += 1;
+        let node = *node;
         let member: usize = fields[2]
             .split('_')
             .next()
             .context("Missing member in sequence ID")?
             .parse()?;
+        if member > max_member {
+            max_member = member;
+        }
         let key = (member, node);
-        if let std::collections::hash_map::Entry::Vacant(entry) = sequences.entry(key) {
-            entry.insert(fields[5].to_string());
-        } else {
-            let representative = graph[node]
-                .dna
-                .get(graph[node].max_len_id)
-                .context("Missing merged-node representative")?;
-            sequences.insert(key, representative.clone());
+        match entries.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let seq = fields[5];
+                let dna_id = if let Some(&id) = dna_index.get(seq) {
+                    id
+                } else {
+                    let id = u32::try_from(dna_index.len())
+                        .context("Too many unique merged DNA sequences")?;
+                    dna_index.insert(seq.to_string(), id);
+                    id
+                };
+                entry.insert(dna_id);
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let representative = graph[node]
+                    .dna
+                    .get(graph[node].max_len_id)
+                    .context("Missing merged-node representative")?;
+                let dna_id = if let Some(&id) = dna_index.get(representative.as_str()) {
+                    id
+                } else {
+                    let id = u32::try_from(dna_index.len())
+                        .context("Too many unique merged DNA sequences")?;
+                    dna_index.insert(representative.clone(), id);
+                    id
+                };
+                *entry.get_mut() = dna_id;
+            }
         }
     }
-    if found.len() != merged_ids.len() {
+    if found_count != total_merged {
         anyhow::bail!("Missing gene metadata for merged nodes");
     }
-    Ok(sequences)
+    drop(packed_ids);
+    drop(other_ids);
+
+    let mut dna_pool = vec![String::new(); dna_index.len()];
+    for (seq, id) in dna_index {
+        dna_pool[id as usize] = seq;
+    }
+
+    let mut by_member: Vec<Vec<(NodeIndex, u32)>> = vec![Vec::new(); max_member + 1];
+    for ((member, node), dna_id) in entries {
+        by_member[member].push((node, dna_id));
+    }
+    for member_entries in &mut by_member {
+        member_entries.sort_unstable_by_key(|(n, _)| n.index());
+        member_entries.shrink_to_fit();
+    }
+
+    Ok(MergedSequences {
+        dna_pool,
+        by_member,
+    })
 }
 
 #[derive(Default)]
@@ -1188,38 +1576,38 @@ impl Coverage {
     }
 }
 
+fn apply_precomputed_conflicts(
+    graph: &mut Graph<GeneNode, GeneEdge>,
+    genomes: &mut [GenomeHits],
+    remove_by_consensus: bool,
+) -> Result<()> {
+    for (member, genome) in genomes.iter().enumerate() {
+        for &node in &genome.rejected_members {
+            if graph[node].members.contains(&member) {
+                crate::merge_nodes::remove_member_from_node(graph, node, member)?;
+            }
+        }
+    }
+    finalize_conflict_deletions(graph, genomes, remove_by_consensus)
+}
+
+#[cfg(test)]
 fn filter_conflicts(
     graph: &mut Graph<GeneNode, GeneEdge>,
     genomes: &mut [GenomeHits],
     remove_by_consensus: bool,
     creation_order_ties: bool,
 ) -> Result<()> {
-    let mut priority: Vec<_> = graph.node_indices().collect();
-    priority.sort_by_key(|&node| {
-        let tie = if creation_order_ties {
-            graph[node].creation_order
-        } else {
-            node.index()
-        };
-        std::cmp::Reverse((graph[node].size, tie, node.index()))
-    });
-    let rank: HashMap<_, _> = priority
-        .into_iter()
-        .enumerate()
-        .map(|(rank, node)| (node, rank))
-        .collect();
+    let filter_ctx = ConflictFilterContext::new(graph, creation_order_ties);
 
     for (member, genome) in genomes.iter_mut().enumerate() {
         let mut nodes: Vec<_> = genome.locations.keys().copied().collect();
-        nodes.sort_by_key(|node| rank[node]);
+        nodes.sort_by_key(|node| filter_ctx.rank[node.index()]);
         let mut coverage: HashMap<&str, Coverage> = HashMap::new();
         let mut rejected = HashSet::new();
         for node in nodes {
             let location = &genome.locations[&node];
-            let max_length = *graph[node]
-                .lengths
-                .iter()
-                .max()
+            let max_length = filter_ctx.max_length[node.index()]
                 .with_context(|| format!("Missing lengths for family {}", node.index()))?;
             let occupied = coverage.entry(&location.contig).or_default();
             if occupied.overlap(location.start, location.end) * 2 >= max_length {
@@ -1234,6 +1622,14 @@ fn filter_conflicts(
         genome.hits.retain(|(node, _)| !rejected.contains(node));
     }
 
+    finalize_conflict_deletions(graph, genomes, remove_by_consensus)
+}
+
+fn finalize_conflict_deletions(
+    graph: &mut Graph<GeneNode, GeneEdge>,
+    genomes: &[GenomeHits],
+    remove_by_consensus: bool,
+) -> Result<()> {
     let empty: Vec<_> = graph
         .node_indices()
         .filter(|&node| graph[node].members.is_empty())
@@ -1337,7 +1733,7 @@ mod tests {
         let hits = search_gff_file(
             gff.to_str().unwrap(),
             &GenomeSearch::default(),
-            &HashMap::new(),
+            &MergedSequences::default(),
             0,
             &RefindOptions {
                 search_radius: 0,
@@ -1385,7 +1781,7 @@ mod tests {
         let (extended, lines) = load_annotation_ids_from(path_str, early, initial.len() as u64, 3)?;
         assert_eq!(lines, 5);
         assert_eq!(extended, load_annotation_ids(path_str)?);
-        assert_eq!(extended["0_0_1"], "ann1b");
+        assert_eq!(&extended["0_0_1"], "ann1b");
         // Errors carry the same line numbers as a full load.
         std::fs::write(&path, format!("{initial}a,s,,x\n"))?;
         let full = load_annotation_ids(path_str).unwrap_err().to_string();
@@ -1519,12 +1915,12 @@ mod tests {
         let unchanged = NodeIndex::new(8);
         let merged = NodeIndex::new(9);
         let search = GenomeSearch {
-            conflicts: BTreeSet::from([
+            conflicts: vec![
                 (unchanged, "first"),
                 (unchanged, "last"),
                 (merged, "first"),
                 (merged, "last"),
-            ]),
+            ],
             searches: (0..16)
                 .map(|node| GeneSearch {
                     node: NodeIndex::new(20 + node),
@@ -1537,7 +1933,8 @@ mod tests {
                 })
                 .collect(),
         };
-        let merged_sequences = HashMap::from([((0, merged), "ATGAAATAG".into())]);
+        let merged_sequences =
+            MergedSequences::from_map(HashMap::from([((0, merged), "ATGAAATAG".into())]));
         let options = RefindOptions {
             search_radius: 20,
             prop_match: 0.2,
@@ -1662,6 +2059,7 @@ mod tests {
                 (low, location("contig", 0, 10)),
                 (high, location("contig", 0, 10)),
             ]),
+            ..Default::default()
         }];
         filter_conflicts(&mut graph, &mut genomes, false, false)?;
         assert!(graph.node_weight(low).is_none());
@@ -1710,6 +2108,7 @@ mod tests {
                     (older, location("contig", 0, 10)),
                     (newer, location("contig", 0, 10)),
                 ]),
+                ..Default::default()
             }];
             filter_conflicts(&mut graph, &mut genomes, false, use_creation_order)?;
             assert!(graph[winner].members.contains(&0));
@@ -1743,6 +2142,7 @@ mod tests {
                     (rejected, location("first", 0, 10)),
                     (retained, location("second", 0, 10)),
                 ]),
+                ..Default::default()
             })
             .collect();
         filter_conflicts(&mut graph, &mut genomes, true, false)?;
@@ -1843,7 +2243,7 @@ mod tests {
             graph.remove_node(hole);
         }
         assert!(neighbor.index() >= graph.node_count());
-        let ids = HashMap::from([
+        let ids: HashMap<String, String> = HashMap::from([
             ("0_0_1".into(), "first".into()),
             ("0_0_2".into(), "second".into()),
             ("1_0_1".into(), "third".into()),
@@ -1916,7 +2316,7 @@ mod tests {
         assert!(graph[missing].seq_ids.contains("0_refound_0"));
         assert_eq!(std::fs::read_to_string(dna)?.matches('>').count(), 1);
         assert_eq!(
-            load_annotation_ids(data.to_str().unwrap())?["0_refound_0"],
+            &load_annotation_ids(data.to_str().unwrap())?["0_refound_0"],
             "0_refound_0"
         );
         let index = crate::family_index::FamilyIndex {
@@ -1968,7 +2368,7 @@ mod tests {
                 searches: vec![search],
                 ..Default::default()
             },
-            &HashMap::new(),
+            &MergedSequences::default(),
             0,
             &options,
             None,
@@ -1987,7 +2387,7 @@ mod tests {
                 searches: vec![search],
                 ..Default::default()
             },
-            &HashMap::new(),
+            &MergedSequences::default(),
             0,
             &options,
             None,
@@ -2030,7 +2430,7 @@ mod tests {
                 searches,
                 ..Default::default()
             },
-            &HashMap::new(),
+            &MergedSequences::default(),
             0,
             &RefindOptions {
                 search_radius: 5000,

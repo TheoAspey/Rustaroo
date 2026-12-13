@@ -39,3 +39,15 @@ pub mod validation;
 // Re-exports for convenience
 pub use args::set_default_args;
 pub use validation::{is_valid_file, is_valid_folder, is_valid_gene};
+
+/// Return freed heap arena pages to the OS on glibc Linux targets after large
+/// transient stages so peak RSS does not carry stale arena fragmentation.
+pub fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        malloc_trim(0);
+    }
+}

@@ -284,9 +284,15 @@ pub fn uppercase_dna_byte(base: u8) -> u8 {
     UPPER[base as usize]
 }
 
+#[cfg(test)]
 pub fn uppercase_dna(sequence: &str) -> String {
     let bytes: Vec<u8> = sequence.bytes().map(uppercase_dna_byte).collect();
     String::from_utf8(bytes).expect("table output is ASCII")
+}
+
+pub fn uppercase_dna_into_bytes(sequence: &str, out: &mut Vec<u8>) {
+    out.clear();
+    out.extend(sequence.bytes().map(uppercase_dna_byte));
 }
 
 /// Append the reverse complement of `piece`, minus its first `skip` output

@@ -499,12 +499,23 @@ fn preloaded_reference_reports_family_errors_in_original_order() {
     }
 }
 
+struct SerialMember {
+    id: String,
+    sample: usize,
+    cluster: u32,
+    scaffold: String,
+    annotation: String,
+    dna: String,
+    refound: bool,
+    location: Option<Location>,
+}
+
 /// The serial loop `read_members` replaced, kept to check the chunked one.
 fn read_members_serial(
     path: &str,
     families: &FxMap<&str, (u32, u32)>,
     sample_count: usize,
-) -> Result<Vec<Member>> {
+) -> Result<Vec<SerialMember>> {
     let mut members = Vec::with_capacity(families.len());
     let mut seen = vec![false; families.len()];
     let mut seen_count = 0usize;
@@ -553,12 +564,12 @@ fn read_members_serial(
         if sample >= sample_count {
             bail!("Genome ID out of range in reference member {id}");
         }
-        let dna = uppercase_dna(fields[5]);
+        let dna = super::genetic_code::uppercase_dna(fields[5]);
         if dna.is_empty() {
             bail!("Empty reference member sequence {id}");
         }
         let refound = id.contains("refound");
-        members.push(Member {
+        members.push(SerialMember {
             id: id.into(),
             sample,
             cluster,
@@ -584,7 +595,7 @@ fn read_members_serial(
     Ok(members)
 }
 
-fn members_text(result: Result<Vec<Member>>) -> String {
+fn serial_members_text(result: Result<Vec<SerialMember>>) -> String {
     match result {
         Ok(members) => members
             .iter()
@@ -597,6 +608,29 @@ fn members_text(result: Result<Vec<Member>>) -> String {
                     m.scaffold,
                     m.annotation,
                     m.dna,
+                    m.refound,
+                    m.location.map(|l| (l.start, l.end, l.strand))
+                )
+            })
+            .collect(),
+        Err(error) => format!("ERR {error:#}"),
+    }
+}
+
+fn loaded_members_text(result: Result<LoadedMembers>) -> String {
+    match result {
+        Ok(loaded) => loaded
+            .members
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} {} {} {} {} {} {} {:?}\n",
+                    m.id,
+                    m.sample,
+                    m.cluster,
+                    loaded.scaffold_pool[m.scaffold as usize],
+                    m.annotation,
+                    loaded.dna_pool[m.dna as usize],
                     m.refound,
                     m.location.map(|l| (l.start, l.end, l.strand))
                 )
@@ -650,8 +684,8 @@ fn chunked_read_members_matches_the_serial_loop() {
             text.push_str(&format!("g,s,{},a,p,ACGT,n,d", ids[next(400) as usize]));
         }
         std::fs::write(path, &text).unwrap();
-        let expected = members_text(read_members_serial(path, &families, 5));
-        let actual = members_text(read_members(path, &families, 5));
+        let expected = serial_members_text(read_members_serial(path, &families, 5));
+        let actual = loaded_members_text(read_members(path, &families, 5));
         assert_eq!(actual, expected, "round {round}");
     }
 }

@@ -8,7 +8,7 @@ use crate::network::{GeneEdge, GeneNode};
 use anyhow::{Context, Result};
 use petgraph::graph::NodeIndex;
 use petgraph::visit::{IntoEdgeReferences, IntoNodeIdentifiers};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -17,16 +17,33 @@ pub use crate::reference::{
     generate_pan_genome_reference, generate_pan_genome_reference_with, preload_reference,
 };
 
+/// Read-only clustering-ID to annotation-ID lookup for output generation.
+pub trait StringLookup {
+    fn get_str(&self, key: &str) -> Option<&str>;
+}
+
+impl<S: std::hash::BuildHasher> StringLookup for HashMap<String, String, S> {
+    fn get_str(&self, key: &str) -> Option<&str> {
+        self.get(key).map(String::as_str)
+    }
+}
+
+impl StringLookup for crate::find_missing::AnnotationIds {
+    fn get_str(&self, key: &str) -> Option<&str> {
+        self.get(key)
+    }
+}
+
 /// Generate Roary-style gene presence/absence CSV
-pub fn generate_roary_gene_presence_absence(
+pub fn generate_roary_gene_presence_absence<M: StringLookup>(
     graph: &Graph<GeneNode, GeneEdge>,
     mems_to_isolates: &HashMap<usize, String>,
-    orig_ids: &HashMap<String, String, impl std::hash::BuildHasher>,
+    orig_ids: &M,
     output_dir: &str,
 ) -> Result<HashMap<NodeIndex, String>> {
     let mut members: Vec<_> = mems_to_isolates.iter().collect();
     members.sort_by_key(|(member, _)| **member);
-    let isolates: Vec<_> = members.iter().map(|(_, name)| (*name).clone()).collect();
+    let isolates: Vec<&str> = members.iter().map(|(_, name)| name.as_str()).collect();
     let mems_to_index: HashMap<usize, usize> = members
         .into_iter()
         .enumerate()
@@ -38,52 +55,50 @@ pub fn generate_roary_gene_presence_absence(
     let csv_path = Path::new(output_dir).join("gene_presence_absence.csv");
     let rtab_path = Path::new(output_dir).join("gene_presence_absence.Rtab");
 
-    let mut roary_file = BufWriter::new(File::create(roary_path)?);
-    let mut csv_file = BufWriter::new(File::create(csv_path)?);
-    let mut rtab_file = BufWriter::new(File::create(rtab_path)?);
+    let mut roary_file = BufWriter::with_capacity(256 * 1024, File::create(roary_path)?);
+    let mut csv_file = BufWriter::with_capacity(256 * 1024, File::create(csv_path)?);
+    let mut rtab_file = BufWriter::with_capacity(256 * 1024, File::create(rtab_path)?);
 
     // Write headers
-    let mut header = vec![
-        "Gene".to_string(),
-        "Non-unique Gene name".to_string(),
-        "Annotation".to_string(),
-        "No. isolates".to_string(),
-        "No. sequences".to_string(),
-        "Avg sequences per isolate".to_string(),
-        "Genome Fragment".to_string(),
-        "Order within Fragment".to_string(),
-        "Accessory Fragment".to_string(),
-        "Accessory Order with Fragment".to_string(),
-        "QC".to_string(),
-        "Min group size nuc".to_string(),
-        "Max group size nuc".to_string(),
-        "Avg group size nuc".to_string(),
-    ];
-    header.extend(isolates.clone());
+    roary_file.write_all(
+        b"Gene,Non-unique Gene name,Annotation,No. isolates,No. sequences,\
+          Avg sequences per isolate,Genome Fragment,Order within Fragment,\
+          Accessory Fragment,Accessory Order with Fragment,QC,\
+          Min group size nuc,Max group size nuc,Avg group size nuc",
+    )?;
+    for name in &isolates {
+        roary_file.write_all(b",")?;
+        roary_file.write_all(name.as_bytes())?;
+    }
+    roary_file.write_all(b"\n")?;
 
-    writeln!(roary_file, "{}", header.join(","))?;
+    csv_file.write_all(b"Gene,Non-unique Gene name,Annotation")?;
+    for name in &isolates {
+        csv_file.write_all(b",")?;
+        csv_file.write_all(name.as_bytes())?;
+    }
+    csv_file.write_all(b"\n")?;
 
-    let simple_header = vec!["Gene", "Non-unique Gene name", "Annotation"];
-    let mut csv_header = simple_header
-        .iter()
-        .map(|s| s.to_string())
-        .collect::<Vec<_>>();
-    csv_header.extend(isolates.clone());
-    writeln!(csv_file, "{}", csv_header.join(","))?;
+    rtab_file.write_all(b"Gene")?;
+    for name in &isolates {
+        rtab_file.write_all(b"\t")?;
+        rtab_file.write_all(name.as_bytes())?;
+    }
+    rtab_file.write_all(b"\n")?;
 
-    let mut rtab_header = vec!["Gene".to_string()];
-    rtab_header.extend(isolates.clone());
-    writeln!(rtab_file, "{}", rtab_header.join("\t"))?;
-
-    // Process each connected component (gene family)
+    // Pass 1: assign deterministic family names and fragment indices in graph
+    // node order and compute each row's exact non-empty isolate count without
+    // buffering the full presence/absence matrix in memory.
     let mut used_gene_names = HashSet::new();
     used_gene_names.insert("".to_string());
-    let mut unique_id_count = 0;
-    let mut frag = 0;
-    let mut entries = Vec::new();
-    let mut family_names = HashMap::new();
+    let mut unique_id_count = 0usize;
+    let mut frag = 0usize;
+    let mut family_names = HashMap::with_capacity(graph.node_count());
+    let mut order: Vec<(usize, usize, NodeIndex)> = Vec::with_capacity(graph.node_count());
+    let mut seen_stamp = vec![0u32; isolates.len()];
+    let mut stamp = 0u32;
+    let mut seq_ids: Vec<&str> = Vec::new();
 
-    // Simple connected component detection
     for node_idx in graph.node_identifiers() {
         frag += 1;
         let node = &graph[node_idx];
@@ -102,21 +117,30 @@ pub fn generate_roary_gene_presence_absence(
             .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '~')
             .collect();
 
-        let gene_name = if !used_gene_names.contains(&clean_name.to_lowercase()) {
-            used_gene_names.insert(clean_name.to_lowercase());
+        let lower = clean_name.to_lowercase();
+        let gene_name = if !used_gene_names.contains(&lower) {
+            used_gene_names.insert(lower);
             clean_name
         } else {
             let fallback = format!("group_{}", unique_id_count);
             unique_id_count += 1;
             fallback
         };
-        family_names.insert(node_idx, gene_name.clone());
+        family_names.insert(node_idx, gene_name);
 
-        // Build presence/absence vector
-        let mut pres_abs = BTreeMap::<usize, String>::new();
-        let mut seq_ids: Vec<_> = node.seq_ids.iter().collect();
-        seq_ids.sort();
-        for seq_id in seq_ids {
+        if stamp == u32::MAX {
+            seen_stamp.fill(0);
+            stamp = 1;
+        } else {
+            stamp += 1;
+        }
+
+        seq_ids.clear();
+        seq_ids.extend(node.seq_ids.iter().map(String::as_str));
+        seq_ids.sort_unstable();
+
+        let mut entry_size = 0usize;
+        for &seq_id in &seq_ids {
             let (member, _) = seq_id.split_once('_').with_context(|| {
                 format!(
                     "Invalid clustering ID in presence/absence output: {}",
@@ -129,64 +153,104 @@ pub fn generate_roary_gene_presence_absence(
             let idx = *mems_to_index
                 .get(&member)
                 .with_context(|| format!("Missing isolate name for genome {}", member))?;
-            let id = orig_ids.get(seq_id).unwrap_or(seq_id);
-            let value = pres_abs.entry(idx).or_default();
-            if value.is_empty() {
-                *value = id.clone();
-            } else {
-                value.push_str(&format!(";{}", id));
+            let id = orig_ids.get_str(seq_id).unwrap_or(seq_id);
+            if !id.is_empty() && seen_stamp[idx] != stamp {
+                seen_stamp[idx] = stamp;
+                entry_size += 1;
             }
         }
 
-        let entry_size = pres_abs.values().filter(|s| !s.is_empty()).count();
-
-        let entry = vec![
-            gene_name.clone(),
-            node.annotation.clone(),
-            node.description.clone(),
-            node.size.to_string(),
-            node.seq_ids.len().to_string(),
-            format!("{:.2}", node.seq_ids.len() as f64 / node.size.max(1) as f64),
-            frag.to_string(),
-            "1".to_string(),
-            "".to_string(),
-            "".to_string(),
-            "".to_string(),
-            node.lengths.iter().min().unwrap_or(&0).to_string(),
-            node.lengths.iter().max().unwrap_or(&0).to_string(),
-            format!(
-                "{:.1}",
-                if !node.lengths.is_empty() {
-                    node.lengths.iter().sum::<usize>() as f64 / node.lengths.len() as f64
-                } else {
-                    0.0
-                }
-            ),
-        ];
-        entries.push((entry_size, gene_name, entry, pres_abs));
+        order.push((entry_size, frag, node_idx));
     }
+    drop(seen_stamp);
 
-    // Sort by entry size (most common first)
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    // Stable descending sort by isolate count preserves node order on ties.
+    order.sort_by(|a, b| b.0.cmp(&a.0));
 
-    for (_size, gene_name, mut entry, sparse) in entries {
-        let mut pres_abs = vec!["".to_string(); isolates.len()];
-        for (index, value) in sparse {
-            pres_abs[index] = value;
+    // Pass 2: stream one family row at a time using a single reusable row buffer.
+    let mut pres_abs = vec![String::new(); isolates.len()];
+    let mut touched = Vec::with_capacity(isolates.len());
+
+    for (_size, frag, node_idx) in order {
+        let node = &graph[node_idx];
+        let gene_name = &family_names[&node_idx];
+
+        seq_ids.clear();
+        seq_ids.extend(node.seq_ids.iter().map(String::as_str));
+        seq_ids.sort_unstable();
+
+        for &seq_id in &seq_ids {
+            let (member, _) = seq_id
+                .split_once('_')
+                .expect("clustering ID validated in pass 1");
+            let member: usize = member.parse().expect("genome ID validated in pass 1");
+            let idx = mems_to_index[&member];
+            let id = orig_ids.get_str(seq_id).unwrap_or(seq_id);
+            let slot = &mut pres_abs[idx];
+            if slot.is_empty() {
+                if !id.is_empty() {
+                    touched.push(idx);
+                    slot.push_str(id);
+                }
+            } else {
+                slot.push(';');
+                slot.push_str(id);
+            }
         }
-        entry.extend(pres_abs.iter().cloned());
-        writeln!(roary_file, "{}", entry.join(","))?;
 
-        let mut simple_entry = entry[0..3].to_vec();
-        simple_entry.extend(pres_abs.iter().map(|s| s.to_string()));
-        writeln!(csv_file, "{}", simple_entry.join(","))?;
+        let avg_seqs = node.seq_ids.len() as f64 / node.size.max(1) as f64;
+        let min_len = *node.lengths.iter().min().unwrap_or(&0);
+        let max_len = *node.lengths.iter().max().unwrap_or(&0);
+        let avg_len = if !node.lengths.is_empty() {
+            node.lengths.iter().sum::<usize>() as f64 / node.lengths.len() as f64
+        } else {
+            0.0
+        };
 
-        write!(rtab_file, "{}\t", gene_name)?;
-        let binary: Vec<_> = pres_abs
-            .iter()
-            .map(|s| if s.is_empty() { "0" } else { "1" })
-            .collect();
-        writeln!(rtab_file, "{}", binary.join("\t"))?;
+        write!(
+            roary_file,
+            "{},{},{},{},{},{:.2},{},1,,,,{},{},{:.1}",
+            gene_name,
+            node.annotation,
+            node.description,
+            node.size,
+            node.seq_ids.len(),
+            avg_seqs,
+            frag,
+            min_len,
+            max_len,
+            avg_len,
+        )?;
+        for cell in &pres_abs {
+            roary_file.write_all(b",")?;
+            roary_file.write_all(cell.as_bytes())?;
+        }
+        roary_file.write_all(b"\n")?;
+
+        write!(
+            csv_file,
+            "{},{},{}",
+            gene_name, node.annotation, node.description
+        )?;
+        for cell in &pres_abs {
+            csv_file.write_all(b",")?;
+            csv_file.write_all(cell.as_bytes())?;
+        }
+        csv_file.write_all(b"\n")?;
+
+        rtab_file.write_all(gene_name.as_bytes())?;
+        if isolates.is_empty() {
+            rtab_file.write_all(b"\t\n")?;
+        } else {
+            for cell in &pres_abs {
+                rtab_file.write_all(if cell.is_empty() { b"\t0" } else { b"\t1" })?;
+            }
+            rtab_file.write_all(b"\n")?;
+        }
+
+        for idx in touched.drain(..) {
+            pres_abs[idx].clear();
+        }
     }
 
     roary_file.flush()?;
@@ -219,57 +283,58 @@ pub fn generate_common_struct_presence_absence(
     let mut centres: Vec<NodeIndex> = graph.node_identifiers().collect();
     centres.sort_by_key(|node| (graph[*node].creation_order, node.index()));
 
-    let mut rows = Vec::new();
+    let path = Path::new(output_dir).join("struct_presence_absence.Rtab");
+    let mut file = BufWriter::new(File::create(path)?);
+    file.write_all(b"Gene")?;
+    for name in isolate_names {
+        write!(file, "\t{name}")?;
+    }
+    file.write_all(b"\n")?;
+
     let mut incident = Vec::new();
+    let mut shared = Vec::new();
     for centre in centres {
         ordered_edges(graph, centre, &mut incident);
         if incident.len() < 3 {
             continue;
         }
+        let centre_name = family_names.get(&centre).map_or("", String::as_str);
         for left in 0..incident.len() {
+            let left_edge = incident[left].1;
+            let first_name = family_names.get(&incident[left].2).map_or("", String::as_str);
             for right in (left + 1)..incident.len() {
-                let left_edge = incident[left].1;
                 let right_edge = incident[right].1;
-                let shared: std::collections::BTreeSet<usize> = graph[left_edge]
-                    .members
-                    .intersection(&graph[right_edge].members)
-                    .copied()
-                    .collect();
+                shared.clear();
+                shared.extend(
+                    graph[left_edge]
+                        .members
+                        .intersection(&graph[right_edge].members)
+                        .copied(),
+                );
                 if shared.len() < min_variant_support {
                     continue;
                 }
-                let first = incident[left].2;
-                let second = incident[right].2;
-                rows.push((
-                    format!(
-                        "{}-{}-{}",
-                        family_names.get(&first).map_or("", String::as_str),
-                        family_names.get(&centre).map_or("", String::as_str),
-                        family_names.get(&second).map_or("", String::as_str)
-                    ),
-                    shared,
-                ));
+                let second_name = family_names
+                    .get(&incident[right].2)
+                    .map_or("", String::as_str);
+                write!(file, "{first_name}-{centre_name}-{second_name}")?;
+                // Both `members` and `shared` (from BTreeSet intersection) are
+                // strictly ascending, so a single linear merge matches `contains`.
+                let mut si = 0;
+                for &member in &members {
+                    while si < shared.len() && shared[si] < member {
+                        si += 1;
+                    }
+                    if si < shared.len() && shared[si] == member {
+                        file.write_all(b"\t1")?;
+                        si += 1;
+                    } else {
+                        file.write_all(b"\t0")?;
+                    }
+                }
+                file.write_all(b"\n")?;
             }
         }
-    }
-
-    let path = Path::new(output_dir).join("struct_presence_absence.Rtab");
-    let mut file = BufWriter::new(File::create(path)?);
-    write!(file, "Gene")?;
-    for name in isolate_names {
-        write!(file, "\t{name}")?;
-    }
-    writeln!(file)?;
-    for (name, shared) in &rows {
-        write!(file, "{name}")?;
-        for member in &members {
-            write!(
-                file,
-                "\t{}",
-                if shared.contains(member) { "1" } else { "0" }
-            )?;
-        }
-        writeln!(file)?;
     }
     file.flush()?;
     Ok(())

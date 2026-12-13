@@ -103,6 +103,7 @@ impl GlobalPattern {
         }
     }
 
+    #[cfg(test)]
     fn advance(&self, states: &mut [GlobalState], base: u8) -> usize {
         // A global alignment charges for every target prefix: the top row
         // increases by one, unlike the free-prefix HW endpoint search.
@@ -194,10 +195,22 @@ fn advance_refind_block(state: &mut GlobalState, equal: u64, boundary: u64, carr
     next_carry
 }
 
+/// Cap retained DP traceback buffers per worker thread at 4 MiB so a single
+/// rare giant gene (e.g. 15–30 kb) cannot pin 50–150 MiB on every thread.
+const SCRATCH_RETAIN_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct ColumnBand {
+    offset: usize,
+    low: u32,
+    high: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct RefindScratch {
     states: Vec<GlobalState>,
     columns: Vec<GlobalState>,
+    col_bands: Vec<ColumnBand>,
     previous: Vec<usize>,
     current: Vec<usize>,
     paths: Vec<u8>,
@@ -206,6 +219,22 @@ pub(crate) struct RefindScratch {
 }
 
 impl RefindScratch {
+    #[inline]
+    fn release_oversized_columns(&mut self) {
+        if self.columns.capacity() * std::mem::size_of::<GlobalState>() > SCRATCH_RETAIN_BYTES {
+            self.columns = Vec::new();
+        }
+        if self.col_bands.capacity() * std::mem::size_of::<ColumnBand>() > SCRATCH_RETAIN_BYTES {
+            self.col_bands = Vec::new();
+        }
+    }
+
+    #[inline]
+    fn release_oversized_paths(&mut self) {
+        if self.paths.capacity() > SCRATCH_RETAIN_BYTES {
+            self.paths = Vec::new();
+        }
+    }
     #[inline(always)]
     fn distance(&self, pattern: &GlobalPattern, row: usize, column: usize) -> usize {
         if row == 0 {
@@ -215,7 +244,16 @@ impl RefindScratch {
             return row;
         }
         let block = (row - 1) / 64;
-        let state = self.columns[(column - 1) * pattern.boundaries.len() + block];
+        let band = self.col_bands[column - 1];
+        let low = band.low as usize;
+        let high = band.high as usize;
+        if block >= high {
+            // Unstarted blocks retain their column-zero reset state, whose
+            // decoded distance at `row` is identically `row`.
+            return row;
+        }
+        debug_assert!(block >= low, "traceback read below active band");
+        let state = self.columns[band.offset + (block - low)];
         let local_row = (row - 1) % 64 + 1;
         let above = if local_row == 64 {
             0
@@ -484,14 +522,16 @@ impl RefindMatcher {
         let first_target = &target[first_start..first_end];
         let width = first_target.len();
         forward.reset(&mut scratch.states);
-        scratch.columns.clear();
-        scratch.columns.reserve(width * forward.boundaries.len());
         // The traceback only visits cells at or below `best` and their
-        // immediate neighbours, so the same band as `find_start` applies,
-        // widened by a margin of two rows: blocks not yet started still hold
-        // their column-zero values (an upper bound for rows below the band),
-        // and dropped blocks are never read.
+        // immediate neighbours, so only blocks inside `low..high` need to be
+        // stored per column: blocks `>= high` decode directly to `row`, and
+        // dropped blocks `< low` are never read.
         let blocks = forward.boundaries.len();
+        let max_band_blocks = blocks.min(best.saturating_mul(2).saturating_add(4) / 64 + 3);
+        scratch.columns.clear();
+        scratch.columns.reserve(width * max_band_blocks);
+        scratch.col_bands.clear();
+        scratch.col_bands.reserve(width);
         let mut low = 0;
         let mut high = blocks.min(best.saturating_add(3) / 64 + 1);
         for (column, &base) in first_target.iter().enumerate() {
@@ -509,7 +549,12 @@ impl RefindMatcher {
                 low += 1;
             }
             forward.advance_range(&mut scratch.states, base, low, high);
-            scratch.columns.extend_from_slice(&scratch.states);
+            scratch.col_bands.push(ColumnBand {
+                offset: scratch.columns.len(),
+                low: low as u32,
+                high: high as u32,
+            });
+            scratch.columns.extend_from_slice(&scratch.states[low..high]);
         }
         let (mut i, mut j) = (self.length, width);
         let mut trailing = 0;
@@ -534,6 +579,7 @@ impl RefindMatcher {
                 }
             }
         }
+        scratch.release_oversized_columns();
         RefindAlignment {
             distance: best,
             start,
@@ -655,6 +701,7 @@ impl RefindMatcher {
                 j -= 1;
             }
         }
+        scratch.release_oversized_paths();
         RefindAlignment {
             distance: best,
             start,
@@ -993,10 +1040,16 @@ mod tests {
             let pattern = GlobalPattern::new(query.iter().copied());
             pattern.reset(&mut scratch.states);
             scratch.columns.clear();
+            scratch.col_bands.clear();
             let mut previous: Vec<_> = (0..=length).collect();
             let mut current = vec![0; length + 1];
             for (column, &base) in target.iter().enumerate() {
                 pattern.advance(&mut scratch.states, base);
+                scratch.col_bands.push(ColumnBand {
+                    offset: scratch.columns.len(),
+                    low: 0,
+                    high: scratch.states.len() as u32,
+                });
                 scratch.columns.extend_from_slice(&scratch.states);
                 current[0] = column + 1;
                 for row in 1..=length {
