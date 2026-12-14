@@ -1,6 +1,9 @@
 *
 !Cargo.toml
 !Cargo.lock
+!Dockerfile
 !LICENSE
 !src/
 !src/**
+!docker/cdhit/
+!docker/cdhit/**

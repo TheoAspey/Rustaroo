@@ -13,6 +13,45 @@ pub(crate) struct RefindAlignment {
     pub terminal_insertions: usize,
 }
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) enum WindowFilter {
+    Full,
+    HighIdentity,
+    HighCoverage,
+}
+
+// Every nonterminal edit can spoil at most one disjoint 12-byte target
+// tile. A run of M real bases contains at least (M - 22) / 12 whole tiles.
+// The score uses m real bases from the last optimum but discounts terminal
+// insertions from the first. If those endpoints differ, the first precedes
+// the final column, so d <= limit <= L/8 (see align_inner). Its real span
+// M is >= min(m, 3L/8): it uses at most L/2 padding or covers the whole core.
+// Also m <= L+d <= 9L/8. If endpoints agree, M=m even with a long terminal
+// insertion. Thus with m > L/5 and < m/50 other edits, at least
+// floor(L/128) - 1 tiles must occur in the query. Collisions only add hits.
+fn has_identity_tiles(query: &[u8], core: &[u8]) -> bool {
+    fn bit(bytes: &[u8]) -> (usize, u64) {
+        let word = u64::from_le_bytes(bytes.try_into().unwrap());
+        let hash = (word.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize;
+        (hash >> 6, 1 << (hash & 63))
+    }
+
+    let mut seen = [0u64; 1024];
+    for word in query.windows(8) {
+        let (slot, mask) = bit(word);
+        seen[slot] |= mask;
+    }
+    let contains = |word: &[u8]| {
+        let (slot, mask) = bit(word);
+        seen[slot] & mask != 0
+    };
+    let mut hits = 0;
+    for tile in core.chunks_exact(12) {
+        hits += usize::from(contains(&tile[..8]) & contains(&tile[4..]));
+    }
+    hits >= query.len() / 128 - 1
+}
+
 fn refind_equal(a: u8, b: u8) -> bool {
     a == b
         || (b"ACGT".contains(&a) && b"NE".contains(&b))
@@ -22,6 +61,8 @@ fn refind_equal(a: u8, b: u8) -> bool {
 pub(crate) struct RefindMatcher {
     query: Vec<u8>,
     length: usize,
+    matches_padding: bool,
+    unmatched_tail: Option<usize>,
     #[cfg(test)]
     matcher: Myers<u64>,
     forward: OnceCell<GlobalPattern>,
@@ -100,6 +141,25 @@ impl GlobalPattern {
                 negative: 0,
                 distance: ((block + 1) * 64).min(self.length),
             });
+        }
+    }
+
+    fn reset_after_padding(&self, states: &mut Vec<GlobalState>, prefix: usize, global: bool) {
+        self.reset(states);
+        if prefix == 0 {
+            return;
+        }
+        // All p columns match every row: D(i,p) is |i-p| for global
+        // alignment and max(i-p,0) for HW (which has a free target prefix).
+        for (block, state) in states.iter_mut().enumerate() {
+            let matched = prefix.saturating_sub(block * 64).min(64);
+            state.positive = u64::MAX.checked_shl(matched as u32).unwrap_or(0);
+            if global {
+                state.negative = !state.positive;
+                state.distance = state.distance.abs_diff(prefix);
+            } else {
+                state.distance = state.distance.saturating_sub(prefix);
+            }
         }
     }
 
@@ -272,9 +332,24 @@ impl RefindMatcher {
         if query.is_empty() {
             return None;
         }
+        let unmatched_tail = query.iter().all(|b| b"ACGT".contains(b)).then(|| {
+            b"ACGT"
+                .iter()
+                .map(|base| {
+                    query
+                        .iter()
+                        .rev()
+                        .position(|b| b == base)
+                        .unwrap_or(query.len())
+                })
+                .max()
+                .unwrap()
+        });
         Some(Self {
             query: query.to_vec(),
             length: query.len(),
+            matches_padding: query.iter().all(|&base| refind_equal(base, b'E')),
+            unmatched_tail,
             #[cfg(test)]
             matcher: {
                 let mut builder = MyersBuilder::new();
@@ -290,15 +365,37 @@ impl RefindMatcher {
         })
     }
 
+    pub(crate) fn window_filter(&self, threshold: f64, prop_match: f64) -> WindowFilter {
+        if self.length < 128 || self.unmatched_tail.is_none() {
+            WindowFilter::Full
+        } else if threshold >= 0.98 && prop_match >= 0.2 {
+            WindowFilter::HighIdentity
+        } else if threshold >= 0.8 && prop_match >= 0.7 {
+            WindowFilter::HighCoverage
+        } else {
+            WindowFilter::Full
+        }
+    }
+
     #[cfg(test)]
     pub fn align(&self, target: &[u8]) -> Option<RefindAlignment> {
         self.align_with_scratch(target, &mut RefindScratch::default())
     }
 
-    pub(crate) fn align_with_scratch(
+    #[cfg(test)]
+    fn align_with_scratch(
         &self,
         target: &[u8],
         scratch: &mut RefindScratch,
+    ) -> Option<RefindAlignment> {
+        self.align_window(target, scratch, WindowFilter::Full)
+    }
+
+    pub(crate) fn align_window(
+        &self,
+        target: &[u8],
+        scratch: &mut RefindScratch,
+        filter: WindowFilter,
     ) -> Option<RefindAlignment> {
         // The baseline x86-64 target has no popcount instruction, and the
         // block-pruning test and traceback popcount once per column. Use the
@@ -306,9 +403,9 @@ impl RefindMatcher {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("popcnt") {
             // SAFETY: the CPU supports popcnt, checked just above.
-            return unsafe { self.align_with_popcnt(target, scratch) };
+            return unsafe { self.align_with_popcnt(target, scratch, filter) };
         }
-        self.align_inner(target, scratch)
+        self.align_inner(target, scratch, filter)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -317,17 +414,94 @@ impl RefindMatcher {
         &self,
         target: &[u8],
         scratch: &mut RefindScratch,
+        filter: WindowFilter,
     ) -> Option<RefindAlignment> {
-        self.align_inner(target, scratch)
+        self.align_inner(target, scratch, filter)
     }
 
     #[inline(always)]
-    fn align_inner(&self, target: &[u8], scratch: &mut RefindScratch) -> Option<RefindAlignment> {
+    fn align_inner(
+        &self,
+        target: &[u8],
+        scratch: &mut RefindScratch,
+        filter: WindowFilter,
+    ) -> Option<RefindAlignment> {
         if target.is_empty() {
             return None;
         }
+        if filter != WindowFilter::Full {
+            let padding = self.length / 2;
+            let core = &target[padding..target.len() - padding];
+            // A later exact match must also contain this prefix, even if
+            // it extends into the wildcard padding. Keep the last-end tie.
+            let prefix = &self.query[..self.length - padding];
+            if let Some(index) = memchr::memmem::rfind(core, prefix) {
+                let width = self.length.min(core.len() - index);
+                if core[index..index + width] == self.query[..width] {
+                    return Some(RefindAlignment {
+                        distance: 0,
+                        start: padding + index,
+                        end: padding + index + self.length,
+                        terminal_insertions: 0,
+                    });
+                }
+            }
+            // Earliest start excludes leading insertions (at column zero E
+            // matches and traceback prefers insertion over a tied diagonal).
+            // Before the last column, the trailing insertions cannot include
+            // the next base: matching it would improve the optimum. Thus for
+            // distance d, d - tail <= segment_length / N <= (length + d) / N.
+            let tail = self.unmatched_tail.expect("unambiguous query");
+            let n = if filter == WindowFilter::HighIdentity {
+                50
+            } else {
+                5
+            };
+            let limit = (self.length + n * tail).div_ceil(n - 1);
+            if filter == WindowFilter::HighIdentity
+                && self.length >= 256
+                && limit <= self.length / 8
+                && !has_identity_tiles(&self.query, core)
+            {
+                return None;
+            }
+            if let Some((best, first, last)) =
+                self.single_pass_endpoints_within(target, scratch, limit)
+            {
+                return Some(self.recover(target, best, first, last, scratch));
+            }
+            // At the last column, real bases <= length - padding + edits.
+            // At 80% identity this cannot cover 70% of the query. At 98%,
+            // test the last unpadded column before falling back to full DP.
+            if filter == WindowFilter::HighCoverage
+                || !self.possible_padded_end(scratch, (self.length - padding).div_ceil(49))
+            {
+                return None;
+            }
+        }
         let (best, first_end, last_end) = self.single_pass_endpoints(target, scratch)?;
         Some(self.recover(target, best, first_end, last_end, scratch))
+    }
+
+    // Remove the trailing insertions, then strip the matching E suffix
+    // diagonally. The remaining query prefix must cover >20% real bases
+    // (minus at most `edits` gaps) at the last unpadded column. The bounded
+    // scan leaves exactly that column in scratch; pruned rows exceed `edits`.
+    fn possible_padded_end(&self, scratch: &RefindScratch, edits: usize) -> bool {
+        let min_row = self.length / 5 - edits;
+        for (block, state) in scratch.states.iter().enumerate().skip((min_row - 1) / 64) {
+            let bottom = ((block + 1) * 64).min(self.length);
+            let mut distance = state.distance;
+            for row in ((block * 64 + 1).max(min_row)..=bottom).rev() {
+                if distance <= edits {
+                    return true;
+                }
+                let shift = (row - 1) % 64;
+                distance += ((state.negative >> shift) & 1) as usize;
+                distance -= ((state.positive >> shift) & 1) as usize;
+            }
+        }
+        false
     }
 
     /// A cheap first distance limit: zero when the query occurs verbatim in
@@ -371,25 +545,53 @@ impl RefindMatcher {
         let pattern = self
             .forward
             .get_or_init(|| GlobalPattern::new(self.query.iter().copied()));
-        pattern.reset(&mut scratch.states);
-        let states = &mut scratch.states;
-        let blocks = states.len();
-        let mut active = blocks;
         let mut bound = limit.min(self.length);
         let mut first = 0;
         let mut last = 0;
-        for (index, &base) in target.iter().enumerate() {
+        let (prefix, core_end) = if self.matches_padding {
+            let prefix = target.iter().take_while(|&&base| base == b'E').count();
+            let suffix = target[prefix..]
+                .iter()
+                .rev()
+                .take_while(|&&base| base == b'E')
+                .count();
+            (prefix, target.len() - suffix)
+        } else {
+            (0, target.len())
+        };
+        pattern.reset_after_padding(&mut scratch.states, prefix, false);
+        let states = &mut scratch.states;
+        let blocks = states.len();
+        let mut active = blocks;
+        if prefix != 0 {
+            let distance = self.length.saturating_sub(prefix);
+            if distance <= bound {
+                bound = distance;
+                first = self.length.min(prefix);
+                last = prefix;
+            }
+        }
+        for (core_index, &base) in target[prefix..core_end].iter().enumerate() {
+            let index = prefix + core_index;
             let offset = usize::from(pattern.slots[usize::from(base)]) * blocks;
             let equalities = &pattern.masks[offset..offset + blocks];
             // HW starts a new target substring for free at each column.
             let (mut positive_carry, mut negative_carry) = (0, 0);
-            for ((state, &equal), &shift) in states[..active]
-                .iter_mut()
-                .zip(equalities)
-                .zip(&pattern.shifts)
-            {
+            // All blocks except the final query block have a fixed high bit.
+            // Keep the runtime shift out of the carry chain for those blocks.
+            let full = active.min(blocks - 1);
+            for (state, &equal) in states[..full].iter_mut().zip(equalities) {
                 (positive_carry, negative_carry) =
-                    advance_block_bits(state, equal, shift, positive_carry, negative_carry);
+                    advance_block_bits(state, equal, 63, positive_carry, negative_carry);
+            }
+            if active == blocks {
+                (positive_carry, negative_carry) = advance_block_bits(
+                    &mut states[full],
+                    equalities[full],
+                    pattern.shifts[full],
+                    positive_carry,
+                    negative_carry,
+                );
             }
             let carry = positive_carry as i8 - negative_carry as i8;
             if active < blocks
@@ -446,6 +648,42 @@ impl RefindMatcher {
                 active -= 1;
             }
         }
+        // An all-matching column copies the previous column one row down:
+        // its zero-cost diagonal cannot lose to either unit-cost gap. Read
+        // only active rows (all discarded rows exceeded the bound).
+        let suffix = target.len() - core_end;
+        if suffix != 0 {
+            let low = self.length.saturating_sub(suffix).max(1);
+            let high = (self.length - 1).min(active * 64);
+            if low <= high {
+                for block in ((low - 1) / 64..=(high - 1) / 64).rev() {
+                    let state = states[block];
+                    let bottom = ((block + 1) * 64).min(self.length);
+                    let mut distance = state.distance;
+                    for row in ((block * 64 + 1).max(low)..=bottom).rev() {
+                        if row <= high && distance <= bound {
+                            let end = core_end + (self.length - row);
+                            if first == 0 || distance < bound {
+                                first = end;
+                            }
+                            last = end;
+                            bound = distance;
+                        }
+                        let shift = (row - 1) % 64;
+                        distance += ((state.negative >> shift) & 1) as usize;
+                        distance -= ((state.positive >> shift) & 1) as usize;
+                    }
+                }
+            }
+            if suffix >= self.length {
+                if first == 0 || bound != 0 {
+                    first = core_end + self.length;
+                }
+                last = target.len();
+                bound = 0;
+            }
+        }
+        states.truncate(active);
         (first != 0).then_some((bound, first, last))
     }
 
@@ -478,7 +716,17 @@ impl RefindMatcher {
             .reverse
             .get_or_init(|| GlobalPattern::new(self.query.iter().rev().copied()));
         let find_start = |end: usize, scratch: &mut RefindScratch| {
-            reverse.reset(&mut scratch.states);
+            let max_width = end.min(self.length.saturating_add(best));
+            let padding = if self.matches_padding {
+                target[end - max_width..end]
+                    .iter()
+                    .rev()
+                    .take_while(|&&b| b == b'E')
+                    .count()
+            } else {
+                0
+            };
+            reverse.reset_after_padding(&mut scratch.states, padding, true);
             let blocks = reverse.boundaries.len();
             // Only cells within `best` of the diagonal can be at or below
             // `best` (a cell is at least |i - j|), and only those decide
@@ -490,9 +738,14 @@ impl RefindMatcher {
             // at most `best` (an optimal path never passes a larger cell), so
             // the columns where the last row equals `best` are unchanged.
             let mut low = 0;
-            let mut high = blocks.min(best.saturating_add(1) / 64 + 1);
+            let mut high = blocks.min((padding + best + 1) / 64 + 1);
             let mut start = None;
-            for j in 1..=end.min(self.length.saturating_add(best)) {
+            for width in [self.length - best, self.length + best] {
+                if width != 0 && width <= padding {
+                    start = Some(end - width);
+                }
+            }
+            for j in padding + 1..=max_width {
                 while high < blocks && 64 * high < j + best {
                     let width = (self.length - high * 64).min(64);
                     scratch.states[high] = GlobalState {
@@ -519,6 +772,17 @@ impl RefindMatcher {
         } else {
             find_start(first_end, scratch)
         };
+        // An insertion at an interior start could consume the preceding byte
+        // instead, contradicting earliest optimal start. At a unique interior
+        // endpoint a trailing insertion could similarly extend the endpoint.
+        if first_start > 0 && first_end == last_end && last_end < target.len() {
+            return RefindAlignment {
+                distance: best,
+                start,
+                end: last_end,
+                terminal_insertions: 0,
+            };
+        }
         let first_target = &target[first_start..first_end];
         let width = first_target.len();
         forward.reset(&mut scratch.states);
@@ -529,9 +793,11 @@ impl RefindMatcher {
         let blocks = forward.boundaries.len();
         let max_band_blocks = blocks.min(best.saturating_mul(2).saturating_add(4) / 64 + 3);
         scratch.columns.clear();
-        scratch.columns.reserve(width * max_band_blocks);
         scratch.col_bands.clear();
-        scratch.col_bands.reserve(width);
+        if first_start == 0 {
+            scratch.columns.reserve(width * max_band_blocks);
+            scratch.col_bands.reserve(width);
+        }
         let mut low = 0;
         let mut high = blocks.min(best.saturating_add(3) / 64 + 1);
         for (column, &base) in first_target.iter().enumerate() {
@@ -549,12 +815,31 @@ impl RefindMatcher {
                 low += 1;
             }
             forward.advance_range(&mut scratch.states, base, low, high);
-            scratch.col_bands.push(ColumnBand {
-                offset: scratch.columns.len(),
-                low: low as u32,
-                high: high as u32,
-            });
-            scratch.columns.extend_from_slice(&scratch.states[low..high]);
+            if first_start == 0 {
+                scratch.col_bands.push(ColumnBand {
+                    offset: scratch.columns.len(),
+                    low: low as u32,
+                    high: high as u32,
+                });
+                scratch
+                    .columns
+                    .extend_from_slice(&scratch.states[low..high]);
+            }
+        }
+        if first_start > 0 {
+            // Only trailing insertions can remain. Insertion wins traceback
+            // ties, so these are the final column's consecutive +1 deltas.
+            let trailing = (0..self.length)
+                .rev()
+                .take(best)
+                .take_while(|&i| scratch.states[i / 64].positive & (1u64 << (i % 64)) != 0)
+                .count();
+            return RefindAlignment {
+                distance: best,
+                start,
+                end: last_end,
+                terminal_insertions: trailing,
+            };
         }
         let (mut i, mut j) = (self.length, width);
         let mut trailing = 0;
@@ -876,6 +1161,79 @@ mod tests {
     }
 
     #[test]
+    fn identity_screen_keeps_short_padded_matches_at_every_tile_offset() {
+        let mut seed = 0x1658_c704;
+        let query = random_sequence(1024, b"ACGT", &mut seed);
+        assert!(!has_identity_tiles(&query, &vec![b'A'; 5000]));
+        for start in 0..12 {
+            let mut core = vec![b'T'; start];
+            core.extend_from_slice(&query[..205]);
+            for index in [15, 65, 115, 165] {
+                core[start + index] = b'A';
+            }
+            assert!(has_identity_tiles(&query, &core));
+        }
+    }
+
+    #[test]
+    fn strict_window_preserves_scored_hits_including_terminal_insertions() {
+        let mut seed = 0x25c4_7f31;
+        let mut scratch = RefindScratch::default();
+        let mut rejected = 0;
+        let mut padded_hits = 0;
+        for case in 0..480 {
+            let n = [128, 129, 191, 256, 513, 1000][case % 6];
+            let query = random_sequence(n, b"ACGT", &mut seed);
+            let mut core = random_sequence(3 * n, b"ACGT", &mut seed);
+            match case / 6 % 7 {
+                0 => core[n..2 * n].copy_from_slice(&query),
+                1 => {
+                    core[n..2 * n].copy_from_slice(&query);
+                    for base in core[n..2 * n].iter_mut().step_by(51) {
+                        *base = b'A';
+                    }
+                }
+                2 => core[3 * n - n / 3..].copy_from_slice(&query[..n / 3]),
+                3 => core.truncate(n / 3),
+                4 => {
+                    core[..n].copy_from_slice(&query);
+                    core[2 * n..].copy_from_slice(&query);
+                    core.truncate(3 * n - n / 2);
+                }
+                5 => {
+                    core[n..2 * n].copy_from_slice(&query);
+                    core.drain(n..n + n / 8);
+                    core.insert(n + n / 3, b'T');
+                }
+                _ => {}
+            }
+            let target = [vec![b'E'; n / 2], core, vec![b'E'; n / 2]].concat();
+            let matcher = RefindMatcher::new(&query).unwrap();
+            let expected = matcher.align_with_scratch(&target, &mut scratch).unwrap();
+            let bases = target[expected.start..expected.end]
+                .iter()
+                .filter(|&&b| b != b'E')
+                .count();
+            let identity =
+                1.0 - (expected.distance - expected.terminal_insertions) as f64 / bases as f64;
+            for (threshold, prop_match) in [(0.98, 0.2), (0.8, 0.7)] {
+                let filter = matcher.window_filter(threshold, prop_match);
+                let found = matcher.align_window(&target, &mut scratch, filter);
+                if found.is_some() || (bases as f64 / n as f64 > prop_match && identity > threshold)
+                {
+                    assert_eq!(found, Some(expected), "case {case} {filter:?}");
+                    if expected.terminal_insertions > n / 10 && identity > 0.98 {
+                        padded_hits += 1;
+                    }
+                } else {
+                    rejected += 1;
+                }
+            }
+        }
+        assert!(rejected > 0 && padded_hits > 0);
+    }
+
+    #[test]
     fn limited_single_pass_is_exact_or_reports_nothing() {
         // The limited scan must return exactly the unlimited endpoints whenever
         // the optimum is within the limit, and nothing otherwise.
@@ -951,6 +1309,45 @@ mod tests {
                     assert_eq!(limited, Some(full), "case {case} limit {limit}");
                 } else {
                     assert_eq!(limited, None, "case {case} limit {limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wildcard_runs_preserve_bounded_endpoints_and_traceback() {
+        let mut scratch = RefindScratch::default();
+        let mut seed = 0xc98d5a41u64;
+        for n in [1, 63, 64, 65, 128, 129, 193] {
+            for alphabet in [&b"ACGT"[..], b"ACGTE", b"N", b"acgt"] {
+                let query = random_sequence(n, alphabet, &mut seed);
+                let matcher = RefindMatcher::new(&query).unwrap();
+                for (prefix, middle, suffix) in [
+                    (n + 1, &b""[..], 0),
+                    (0, &b"T"[..], n + 4),
+                    (n / 2, &b"NNXX"[..], n / 2),
+                    (0, query.as_slice(), n),
+                    (n + 2, query.as_slice(), n + 1),
+                ] {
+                    let target = [vec![b'E'; prefix], middle.to_vec(), vec![b'E'; suffix]].concat();
+                    let mut expected = (usize::MAX, 0, 0);
+                    for (end, distance) in matcher.matcher.find_all_end(&target, n) {
+                        if distance < expected.0 {
+                            expected = (distance, end + 1, end + 1);
+                        } else if distance == expected.0 {
+                            expected.2 = end + 1;
+                        }
+                    }
+                    for limit in [0, expected.0.saturating_sub(1), expected.0, n] {
+                        assert_eq!(
+                            matcher.single_pass_endpoints_within(&target, &mut scratch, limit),
+                            (expected.0 <= limit).then_some(expected)
+                        );
+                    }
+                    assert_eq!(
+                        matcher.align_with_scratch(&target, &mut scratch),
+                        full_refind(&query, &target)
+                    );
                 }
             }
         }

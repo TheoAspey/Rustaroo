@@ -263,6 +263,46 @@ pub fn generate_network_compact(
     prot_seq_file: &str,
     all_dna: bool,
 ) -> Result<CompactNetworkParts> {
+    build_network(cluster_file, data_file, prot_seq_file, all_dna, false)
+}
+
+/// The CLI does not need repeated paralog payloads until their family is
+/// collapsed. Keep the partially populated graph private until then.
+pub struct PendingNetwork(CompactNetworkParts);
+
+impl PendingNetwork {
+    pub fn load(cluster_file: &str, data_file: &str, prot_seq_file: &str) -> Result<Self> {
+        build_network(cluster_file, data_file, prot_seq_file, false, true).map(Self)
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let (graph, _, _) = &self.0;
+        (graph.node_count(), graph.edge_count())
+    }
+
+    pub fn collapse(self) -> Result<(Graph<GeneNode, GeneEdge>, CompactCentroidMap)> {
+        let Self((mut graph, contexts, ids)) = self;
+        crate::clean_network::collapse_paralogs_with(&mut graph, &contexts, |graph, copies| {
+            let (source, rest) = copies.split_first().expect("nonempty paralog group");
+            for &(node, _) in rest {
+                let (first, copy) = graph.index_twice_mut(source.0, node);
+                copy.dna.clone_from(&first.dna);
+                copy.protein.clone_from(&first.protein);
+                copy.annotation.clone_from(&first.annotation);
+                copy.description.clone_from(&first.description);
+            }
+        })?;
+        Ok((graph, ids))
+    }
+}
+
+fn build_network(
+    cluster_file: &str,
+    data_file: &str,
+    prot_seq_file: &str,
+    all_dna: bool,
+    defer_copies: bool,
+) -> Result<CompactNetworkParts> {
     let (seq_to_cluster, cluster_centroids, paralogs) = parse_cluster_file(cluster_file)?;
     let cluster_data = load_cluster_data(data_file, &cluster_centroids, &seq_to_cluster)?;
 
@@ -274,6 +314,7 @@ pub fn generate_network_compact(
         &paralogs,
         all_dna,
     )?;
+    builder.defer_copies = defer_copies;
     while let Some(line) = lines.next_line() {
         let line = line?;
         if let Some(rest) = line.strip_prefix('>') {
@@ -528,6 +569,7 @@ struct GraphBuilder<'a> {
     cluster_data: &'a HashMap<usize, ClusterData>,
     paralogs: &'a HashSet<usize>,
     all_dna: bool,
+    defer_copies: bool,
     graph: Graph<GeneNode, GeneEdge>,
     centroid_context: HashMap<String, Vec<(NodeIndex, usize)>>,
     seqid_to_centroid: CompactCentroidMap,
@@ -571,6 +613,7 @@ impl<'a> GraphBuilder<'a> {
             cluster_data,
             paralogs,
             all_dna,
+            defer_copies: false,
             graph: Graph::default(),
             centroid_context: HashMap::new(),
             seqid_to_centroid,
@@ -640,6 +683,7 @@ impl<'a> GraphBuilder<'a> {
                     seq_id,
                     is_paralog,
                     true,
+                    self.defer_copies && is_paralog && self.centroid_context.contains_key(centroid),
                 )?;
 
                 if is_paralog {
@@ -668,6 +712,7 @@ impl<'a> GraphBuilder<'a> {
                     seq_id,
                     true,
                     false,
+                    self.defer_copies && self.centroid_context.contains_key(centroid),
                 )?;
 
                 self.graph[node_idx].creation_order = self.next_paralog_id;
@@ -699,6 +744,7 @@ impl<'a> GraphBuilder<'a> {
                     self.cluster_data,
                     genome_id,
                     seq_id,
+                    false,
                     false,
                     false,
                 )?;
@@ -792,12 +838,14 @@ fn add_node(
     seq_id: &str,
     is_paralog: bool,
     has_end: bool,
+    defer_payload: bool,
 ) -> Result<NodeIndex> {
     let centroid = cluster_centroids
         .get(&cluster_id)
         .map(|s| s.clone())
         .unwrap_or_default();
     let data = cluster_data.get(&cluster_id);
+    let payload = data.filter(|_| !defer_payload);
 
     let node = GeneNode {
         size: 1,
@@ -815,19 +863,19 @@ fn add_node(
             s
         },
         has_end,
-        protein: data
+        protein: payload
             .as_ref()
             .map(|d| vec![d.prot_sequence.clone()])
             .unwrap_or_default(),
-        dna: data
+        dna: payload
             .as_ref()
             .map(|d| vec![d.dna_sequence.clone()])
             .unwrap_or_default(),
-        annotation: data
+        annotation: payload
             .as_ref()
             .map(|d| d.annotation.clone())
             .unwrap_or_default(),
-        description: data
+        description: payload
             .as_ref()
             .map(|d| d.description.clone())
             .unwrap_or_default(),
@@ -882,6 +930,38 @@ mod tests {
     }
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn deferred_payloads_are_restored_even_without_a_merge() -> Result<()> {
+        let mut clusters = NamedTempFile::new()?;
+        let mut data = NamedTempFile::new()?;
+        let mut proteins = NamedTempFile::new()?;
+        writeln!(
+            clusters,
+            ">Cluster 0\n0 1aa, >0_0_0... *\n1 1aa, >0_0_1... at 100%"
+        )?;
+        writeln!(data, "gff_file,scaffold_name,id,annotation,prot,dna,name,description\na,c,0_0_0,id,K,AAA,example,product")?;
+        writeln!(proteins, ">0_0_0\nK\n>0_0_1\nK")?;
+        let pending = PendingNetwork::load(
+            clusters.path().to_str().unwrap(),
+            data.path().to_str().unwrap(),
+            proteins.path().to_str().unwrap(),
+        )?;
+        let (graph, _, _) = &pending.0;
+        assert_eq!(
+            graph.node_weights().filter(|n| !n.dna.is_empty()).count(),
+            1
+        );
+        let (graph, _) = pending.collapse()?;
+        assert_eq!(graph.node_count(), 2);
+        for node in graph.node_weights() {
+            assert_eq!(node.dna, ["AAA"]);
+            assert_eq!(node.protein, ["K"]);
+            assert_eq!(node.annotation, "example");
+            assert_eq!(node.description, "product");
+        }
+        Ok(())
+    }
 
     #[test]
     fn genome_prefix_matches_split() {

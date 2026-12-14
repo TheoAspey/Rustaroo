@@ -9,6 +9,8 @@ use std::io::{BufRead, BufReader};
 use std::process::Command;
 use std::process::Stdio;
 
+mod cache;
+
 pub(crate) struct CdhitConfig {
     pub identity: f64,
     pub length_ratio: f64,
@@ -45,6 +47,19 @@ pub(crate) fn run_cluster(input: &str, output: &str, config: &CdhitConfig) -> Re
     if config.quiet {
         command.stdout(Stdio::null());
     }
+    let started = std::time::Instant::now();
+    let entry = cache::Entry::for_command(&command, input)?;
+    if let Some(entry) = &entry {
+        if entry.restore(output)? {
+            log::info!(
+                "Replayed {} identity {} in {:.3}s",
+                binary,
+                config.identity,
+                started.elapsed().as_secs_f64()
+            );
+            return Ok(());
+        }
+    }
     let status = command
         .status()
         .with_context(|| format!("Failed to run {}", binary))?;
@@ -56,6 +71,15 @@ pub(crate) fn run_cluster(input: &str, output: &str, config: &CdhitConfig) -> Re
             status
         );
     }
+    if let Some(entry) = entry {
+        entry.publish(output)?;
+    }
+    log::info!(
+        "Ran {} identity {} in {:.3}s",
+        binary,
+        config.identity,
+        started.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
@@ -156,16 +180,13 @@ pub fn parse_cdhit_clusters(clstr_file: &str) -> Result<HashMap<String, Vec<Stri
         let line = line?;
         if line.starts_with('>') {
             if !current_cluster.is_empty() {
-                clusters.insert(current_cluster.clone(), current_members.clone());
+                clusters.insert(current_cluster, current_members);
             }
             current_cluster = line[1..].trim().to_string();
             current_members = Vec::new();
-        } else if line.contains('>') {
-            let parts: Vec<&str> = line.split('>').collect();
-            if parts.len() >= 2 {
-                let seq_id = parts[1].split("...").next().unwrap_or("").trim();
-                current_members.push(seq_id.to_string());
-            }
+        } else if let Some(member) = line.split('>').nth(1) {
+            let seq_id = member.split("...").next().unwrap_or("").trim();
+            current_members.push(seq_id.to_string());
         }
     }
 

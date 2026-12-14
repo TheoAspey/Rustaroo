@@ -433,26 +433,21 @@ fn run_rustaroo_pipeline(
     };
 
     let prot_seq_file = combined_prot.to_str().unwrap();
-    let (mut graph, centroid_context, seqid_to_centroid) = network::generate_network_compact(
+    let pending = network::PendingNetwork::load(
         cluster_file.to_str().unwrap(),
         data_file.to_str().unwrap(),
         prot_seq_file,
-        false,
     )?;
 
-    log::info!(
-        "Initial network: {} nodes, {} edges",
-        graph.node_count(),
-        graph.edge_count()
-    );
+    let (nodes, edges) = pending.counts();
+    log::info!("Initial network: {} nodes, {} edges", nodes, edges);
     timings.push(("Initial network generation", stage_started.elapsed()));
 
     // Step 4: Clean network
     log::info!("Step 4: Cleaning network...");
 
     let stage_started = Instant::now();
-    clean_network::collapse_paralogs(&mut graph, &centroid_context)?;
-    drop(centroid_context);
+    let (mut graph, seqid_to_centroid) = pending.collapse()?;
     timings.push(("Paralog context collapse", stage_started.elapsed()));
     log::info!(
         "Paralog context collapse completed in {:.3}s",
@@ -460,6 +455,7 @@ fn run_rustaroo_pipeline(
     );
 
     let family_started = Instant::now();
+    log::info!("Building DNA similarity index...");
     let stage_started = Instant::now();
     let dna_index = family_index::FamilyIndex::build(
         &graph,
@@ -483,6 +479,7 @@ fn run_rustaroo_pipeline(
     drop(dna_index);
     timings.push(("DNA family collapse", stage_started.elapsed()));
     let family_threshold = rustaroo_args.family_threshold.unwrap_or(0.7);
+    log::info!("Building protein similarity index...");
     let stage_started = Instant::now();
     let protein_index = family_index::FamilyIndex::build(
         &graph,

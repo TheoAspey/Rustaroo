@@ -1,10 +1,10 @@
 //! Missing-gene sequence search in neighboring annotation windows.
 
-use crate::alignment::{RefindAlignment, RefindMatcher, RefindScratch};
+use crate::alignment::{RefindAlignment, RefindMatcher, RefindScratch, WindowFilter};
 use crate::line_reader::LineReader;
 use crate::network::Graph;
 use crate::network::{GeneEdge, GeneNode};
-use crate::prokka::{reverse_complement, translate};
+use crate::prokka::{gff_cds, reverse_complement, translate};
 use anyhow::{Context, Result};
 use dashmap::DashMap;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 /// Search for missing genes using neighboring genome membership.
@@ -113,8 +113,9 @@ pub fn find_missing_with_ids(
     let hits: Result<Vec<_>> = gff_files
         .par_iter()
         .enumerate()
-        .map_init(SearchScratch::default, |scratch, (member, file)| {
-            match search_list.get(&member) {
+        .map_init(
+            SearchScratch::default,
+            |scratch, (member, file)| match search_list.get(&member) {
                 Some(searches) => search_gff_file_impl(
                     file,
                     searches,
@@ -129,8 +130,8 @@ pub fn find_missing_with_ids(
                 )
                 .with_context(|| format!("Missing-gene search failed for {file}")),
                 None => Ok(GenomeHits::default()),
-            }
-        })
+            },
+        )
         .collect();
     let mut genome_hits = match hits {
         Ok(hits) => hits,
@@ -143,7 +144,7 @@ pub fn find_missing_with_ids(
     drop(cache);
     let search_elapsed = search_started.elapsed();
     log::info!(
-        "Refind search single-pass:{}: wall {:.3}s; {} hits, {} misses, {} evictions",
+        "Refind search single-pass:{}: wall {:.3}s; {} hits, {} misses, {} evictions (strand pairs)",
         ALIGNMENT_CACHE_MIB,
         search_elapsed.as_secs_f64(),
         stats.hits,
@@ -363,11 +364,11 @@ impl ConflictFilterContext {
 struct GeneSearch<'a> {
     node: NodeIndex,
     sequence: &'a str,
-    anchors: BTreeSet<&'a str>,
+    anchors: Box<[&'a str]>,
 }
 
 const MIB: usize = 1024 * 1024;
-const ALIGNMENT_CACHE_MIB: usize = 512;
+const ALIGNMENT_CACHE_MIB: usize = 256;
 const ALIGNMENT_CACHE_BUDGET: usize = ALIGNMENT_CACHE_MIB * MIB;
 const ALIGNMENT_CACHE_SHARDS: usize = 64;
 // Account conservatively for table/queue slots and the window allocation.
@@ -423,10 +424,15 @@ impl RefindCache {
 }
 
 struct CachedWindow {
-    query_id: usize,
+    query_id: QueryKey,
     target: PackedWindow,
-    result: Option<RefindAlignment>,
+    result: Arc<OnceLock<StrandAlignments>>,
+    reused: bool,
 }
+
+type StrandAlignments = [Option<RefindAlignment>; 2];
+// A rejected strict search must not hide a hit from a more permissive search.
+type QueryKey = (usize, WindowFilter);
 
 /// A cached search window, stored two bits per base when it is pure
 /// upper-case ACGT (as nearly all contig windows are) and verbatim otherwise.
@@ -566,10 +572,10 @@ impl AlignmentCache {
 
     fn get_or_align(
         &self,
-        query_id: usize,
+        query_id: QueryKey,
         target: &str,
-        align: impl FnOnce() -> Option<RefindAlignment>,
-    ) -> Option<RefindAlignment> {
+        align: impl FnOnce() -> StrandAlignments,
+    ) -> StrandAlignments {
         let charge = target.len().saturating_add(ALIGNMENT_ENTRY_OVERHEAD);
         if charge > self.shard_budget {
             return align();
@@ -581,54 +587,73 @@ impl AlignmentCache {
     fn get_or_align_hashed(
         &self,
         key: u64,
-        query_id: usize,
+        query_id: QueryKey,
         target: &str,
-        align: impl FnOnce() -> Option<RefindAlignment>,
-    ) -> Option<RefindAlignment> {
+        align: impl FnOnce() -> StrandAlignments,
+    ) -> StrandAlignments {
         let shard = &self.shards[key as usize % self.shards.len()];
-        {
-            let mut state = shard.lock();
-            if let Some(window) = state.windows.get(&key) {
-                if window.query_id == query_id && window.target.matches(target) {
-                    let result = window.result;
-                    state.hits += 1;
-                    return result;
-                }
+        let mut state = shard.lock();
+        if let Some(window) = state.windows.get_mut(&key) {
+            if window.query_id == query_id && window.target.matches(target) {
+                window.reused = true;
+                let result = Arc::clone(&window.result);
+                state.hits += 1;
+                drop(state);
+                return *result.get_or_init(align);
             }
             state.misses += 1;
+            drop(state);
+            return align();
         }
-
-        let result = align();
+        state.misses += 1;
+        drop(state);
         let stored = PackedWindow::new(target);
         let charge = stored
             .stored_bytes()
             .saturating_add(ALIGNMENT_ENTRY_OVERHEAD);
         debug_assert!(charge <= self.shard_budget);
         if charge > self.shard_budget {
-            return result;
+            return align();
         }
         let mut state = shard.lock();
-        // A concurrent miss may already have populated the slot. Collisions
-        // also leave the existing entry alone; neither case changes the result.
-        if !state.windows.contains_key(&key) {
-            while state.charged_bytes > self.shard_budget - charge {
-                let oldest = state.fifo.pop_front().expect("charged cache is not empty");
-                let evicted = state.windows.remove(&oldest).expect("FIFO key is cached");
-                state.charged_bytes -= evicted.target.stored_bytes() + ALIGNMENT_ENTRY_OVERHEAD;
-                state.evictions += 1;
+        if let Some(window) = state.windows.get_mut(&key) {
+            if window.query_id == query_id && window.target.matches(target) {
+                window.reused = true;
+                let result = Arc::clone(&window.result);
+                drop(state);
+                return *result.get_or_init(align);
             }
-            state.windows.insert(
-                key,
-                CachedWindow {
-                    query_id,
-                    target: stored,
-                    result,
-                },
-            );
-            state.fifo.push_back(key);
-            state.charged_bytes += charge;
+            drop(state);
+            return align();
         }
-        result
+        while state.charged_bytes > self.shard_budget - charge {
+            let oldest = state.fifo.pop_front().expect("charged cache is not empty");
+            // A verified repeat earns one extra trip around the queue.
+            let entry = state.windows.get_mut(&oldest).expect("FIFO key is cached");
+            if std::mem::take(&mut entry.reused) {
+                state.fifo.push_back(oldest);
+                continue;
+            }
+            let evicted = state.windows.remove(&oldest).expect("FIFO key is cached");
+            state.charged_bytes -= evicted.target.stored_bytes() + ALIGNMENT_ENTRY_OVERHEAD;
+            state.evictions += 1;
+        }
+        // Publish the pending result before computing it. Neither the worker
+        // nor another thread waiting for it holds the shard lock.
+        let result = Arc::new(OnceLock::new());
+        state.windows.insert(
+            key,
+            CachedWindow {
+                query_id,
+                target: stored,
+                result: Arc::clone(&result),
+                reused: false,
+            },
+        );
+        state.fifo.push_back(key);
+        state.charged_bytes += charge;
+        drop(state);
+        *result.get_or_init(align)
     }
 
     fn stats(&self) -> AlignmentStats {
@@ -754,26 +779,14 @@ fn search_gff_file_impl(
 
     let mut annotations: crate::reference::fxhash::HashMap<String, (u32, usize, usize)> =
         Default::default();
-    for line in parts[0]
-        .lines()
-        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
-    {
-        let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() != 9 {
-            anyhow::bail!("Invalid GFF annotation while searching {}", gff_file);
-        }
-        if fields[2] != "CDS" {
-            continue;
-        }
-        let id = fields[8]
-            .split(';')
-            .find_map(|attr| attr.trim().strip_prefix("ID="))
+    for cds in gff_cds(parts[0], true)? {
+        let id = cds
+            .id
             .context("Missing CDS annotation ID in missing-gene search")?;
-        let start: usize = fields[3].parse().context("Invalid GFF start coordinate")?;
-        let end: usize = fields[4].parse().context("Invalid GFF end coordinate")?;
+        let (start, end) = (cds.start, cds.end);
         let &contig_idx = contig_name_to_idx
-            .get(fields[0])
-            .with_context(|| format!("Missing contig {} in {}", fields[0], gff_file))?;
+            .get(cds.seqid)
+            .with_context(|| format!("Missing contig {} in {}", cds.seqid, gff_file))?;
         let sequence_len = contig_seqs[contig_idx as usize].len();
         // The initial reader already left an origin-spanning CDS out of the
         // pangenome. This second pass must do the same, or the search aborts
@@ -782,22 +795,14 @@ fn search_gff_file_impl(
             log::warn!(
                 "Skipping CDS {} on {} at {}..{}: end is past the contig ({} bp)",
                 id,
-                fields[0],
+                cds.seqid,
                 start,
                 end,
                 sequence_len
             );
             continue;
         }
-        if start == 0 || end < start {
-            anyhow::bail!("Out-of-range GFF coordinates for annotation {}", id);
-        }
-        if annotations
-            .insert(id.to_string(), (contig_idx, start, end))
-            .is_some()
-        {
-            anyhow::bail!("Duplicate GFF annotation ID {}", id);
-        }
+        annotations.insert(id.to_string(), (contig_idx, start, end));
     }
 
     // Release the raw GFF file text before allocating reverse-complement contigs.
@@ -834,44 +839,46 @@ fn search_gff_file_impl(
         })
         .collect();
 
-    let resolve_conflict =
-        |scratch: &mut SearchScratch, node: NodeIndex, anchor: &str| -> (NodeIndex, u32, usize, usize) {
-            let &(contig_idx, start, end) = &annotations[anchor];
-            let (loc_start, loc_end) = if let Some(sequence) = merged_sequences.get(member, node) {
-                let contig = &contig_seqs[contig_idx as usize];
-                let reverse = &rc_contigs[contig_idx as usize];
-                let contig_id = &contig_names[contig_idx as usize];
-                let offset = start.saturating_sub(options.search_radius);
-                let window_end = end.saturating_add(options.search_radius).min(contig.len());
-                let min_match = (end - start) as f64 / sequence.len() as f64;
-                let found = cache.get(sequence).and_then(|matcher| {
-                    search_prepared(
-                        sequence,
-                        &matcher,
-                        contig,
-                        reverse,
-                        offset,
-                        window_end,
-                        min_match,
-                        options.merge_id_thresh,
-                        contig_id,
-                        &cache.alignments,
-                        scratch,
-                    )
-                });
-                if let Some(found) = found {
-                    (found.start, found.end)
-                } else {
-                    (offset, offset)
-                }
+    let resolve_conflict = |scratch: &mut SearchScratch,
+                            node: NodeIndex,
+                            anchor: &str|
+     -> (NodeIndex, u32, usize, usize) {
+        let &(contig_idx, start, end) = &annotations[anchor];
+        let (loc_start, loc_end) = if let Some(sequence) = merged_sequences.get(member, node) {
+            let contig = &contig_seqs[contig_idx as usize];
+            let reverse = &rc_contigs[contig_idx as usize];
+            let contig_id = &contig_names[contig_idx as usize];
+            let offset = start.saturating_sub(options.search_radius);
+            let window_end = end.saturating_add(options.search_radius).min(contig.len());
+            let min_match = (end - start) as f64 / sequence.len() as f64;
+            let found = cache.get(sequence).and_then(|matcher| {
+                search_prepared(
+                    sequence,
+                    &matcher,
+                    contig,
+                    reverse,
+                    offset,
+                    window_end,
+                    min_match,
+                    options.merge_id_thresh,
+                    contig_id,
+                    &cache.alignments,
+                    scratch,
+                )
+            });
+            if let Some(found) = found {
+                (found.start, found.end)
             } else {
-                (start - 1, end)
-            };
-            if let Some(progress) = progress {
-                progress.inc(1);
+                (offset, offset)
             }
-            (node, contig_idx, loc_start, loc_end)
+        } else {
+            (start - 1, end)
         };
+        if let Some(progress) = progress {
+            progress.inc(1);
+        }
+        (node, contig_idx, loc_start, loc_end)
+    };
 
     let mut locations: crate::reference::fxhash::HashMap<NodeIndex, (u32, usize, usize)> =
         crate::reference::fxhash::HashMap::with_capacity_and_hasher(
@@ -902,7 +909,7 @@ fn search_gff_file_impl(
         let mut best_hit: Option<(u32, SearchHit)> = None;
         let mut best_score = 0.0;
         let matcher = cache.get(gene_search.sequence);
-        let mut windows = HashMap::with_capacity(gene_search.anchors.len());
+        let mut windows = crate::reference::fxhash::HashSet::default();
 
         for &anchor in &gene_search.anchors {
             let &(contig_idx, start, end) = &annotations[anchor];
@@ -913,25 +920,25 @@ fn search_gff_file_impl(
             let window_end = end
                 .saturating_add(options.search_radius)
                 .min(contig_seq.len());
-            let found = windows
-                .entry((contig_idx, offset, window_end))
-                .or_insert_with(|| {
-                    matcher.as_ref().and_then(|matcher| {
-                        search_prepared(
-                            gene_search.sequence,
-                            matcher,
-                            contig_seq,
-                            rc_contig,
-                            offset,
-                            window_end,
-                            options.prop_match,
-                            options.pairwise_id_thresh,
-                            contig_id,
-                            &cache.alignments,
-                            scratch,
-                        )
-                    })
-                });
+            // A repeated window has the same score and cannot win a strict tie.
+            if gene_search.anchors.len() > 1 && !windows.insert((contig_idx, offset, window_end)) {
+                continue;
+            }
+            let found = matcher.as_ref().and_then(|matcher| {
+                search_prepared(
+                    gene_search.sequence,
+                    matcher,
+                    contig_seq,
+                    rc_contig,
+                    offset,
+                    window_end,
+                    options.prop_match,
+                    options.pairwise_id_thresh,
+                    contig_id,
+                    &cache.alignments,
+                    scratch,
+                )
+            });
             if let Some(hit) = found {
                 if hit.sequence.is_empty() {
                     continue;
@@ -939,7 +946,7 @@ fn search_gff_file_impl(
                 let score = hit.sequence.len() as f64;
                 if score > best_score {
                     best_score = score;
-                    best_hit = Some((contig_idx, hit.clone()));
+                    best_hit = Some((contig_idx, hit));
                 }
             }
         }
@@ -1083,17 +1090,34 @@ fn search_prepared(
         &contig[offset..window_end],
         &reverse[contig.len() - window_end..contig.len() - offset],
     ];
+    // Either strand determines its reverse complement exactly. Cache both
+    // alignments against one verified window, even if it recurs in reverse.
+    let canonical = usize::from(targets[1] < targets[0]);
+    let filter = matcher.matcher.window_filter(threshold, prop_match);
+    let alignments = cache.get_or_align((matcher.id, filter), targets[canonical], || {
+        let filter = if targets[0].bytes().any(|b| BASE_CODES[usize::from(b)] >= 4) {
+            WindowFilter::Full
+        } else {
+            filter
+        };
+        let mut align = |target: &str| {
+            pad_target(&mut scratch.padded, target, padding);
+            matcher
+                .matcher
+                .align_window(scratch.padded.as_bytes(), &mut scratch.alignment, filter)
+        };
+        let first = align(targets[canonical]);
+        let second = if targets[0] == targets[1] {
+            first
+        } else {
+            align(targets[canonical ^ 1])
+        };
+        [first, second]
+    });
     let mut best = None;
     let mut best_score = 0.0;
     for (strand, target) in targets.iter().enumerate() {
-        let mut prepared = false;
-        let Some(alignment) = cache.get_or_align(matcher.id, target, || {
-            pad_target(&mut scratch.padded, target, padding);
-            prepared = true;
-            matcher
-                .matcher
-                .align_with_scratch(scratch.padded.as_bytes(), &mut scratch.alignment)
-        }) else {
+        let Some(alignment) = alignments[canonical ^ strand] else {
             continue;
         };
         let masked = target.contains("NNNNNNNNNNNNNNNNNNNN");
@@ -1101,9 +1125,7 @@ fn search_prepared(
             if !masked && alignment.start >= padding && alignment.end <= padding + target.len() {
                 (*target, alignment.start - padding, alignment.end - padding)
             } else {
-                if !prepared {
-                    pad_target(&mut scratch.padded, target, padding);
-                }
+                pad_target(&mut scratch.padded, target, padding);
                 (scratch.padded.as_str(), alignment.start, alignment.end)
             };
         let mut variants = [
@@ -1332,7 +1354,8 @@ fn build_search_list<'a, M: crate::output::StringLookup>(
     id_to_gff: &'a M,
 ) -> Result<HashMap<usize, GenomeSearch<'a>>> {
     let mut search_list: HashMap<usize, GenomeSearch<'a>> = HashMap::new();
-    let mut seen = HashMap::new();
+    let mut seen = crate::reference::fxhash::HashMap::default();
+    let mut buckets: Vec<(usize, BTreeSet<&'a str>)> = Vec::new();
     // Each neighbour's (member, annotation id) list is resolved once, in the
     // neighbour's own `seq_ids` iteration order, and its conflict locations
     // are recorded at that first visit; later visits only add searches.
@@ -1385,20 +1408,30 @@ fn build_search_list<'a, M: crate::output::StringLookup>(
 
             for &(member, gff_id) in slot.as_ref().unwrap() {
                 if !node.members.contains(&member) {
-                    let genome = search_list.entry(member).or_default();
-                    let searches = &mut genome.searches;
-                    let position = *seen.entry((node_idx, member)).or_insert_with(|| {
-                        let position = searches.len();
-                        searches.push(GeneSearch {
-                            node: node_idx,
-                            sequence: query_seq,
-                            anchors: BTreeSet::new(),
-                        });
+                    let position = if let Some(&(_, position)) =
+                        seen.get(&member).filter(|&&(node, _)| node == node_idx)
+                    {
                         position
-                    });
-                    searches[position].anchors.insert(gff_id);
+                    } else {
+                        let position = buckets.len();
+                        buckets.push((member, BTreeSet::new()));
+                        seen.insert(member, (node_idx, position));
+                        position
+                    };
+                    buckets[position].1.insert(gff_id);
                 }
             }
+        }
+        for (member, anchors) in buckets.drain(..) {
+            search_list
+                .entry(member)
+                .or_default()
+                .searches
+                .push(GeneSearch {
+                    node: node_idx,
+                    sequence: query_seq,
+                    anchors: anchors.into_iter().collect(),
+                });
         }
     }
 
@@ -1723,6 +1756,51 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn multipart_cds_is_one_gene_and_one_refind_anchor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gff = dir.path().join("split.gff");
+        let first = format!("ATG{}", "C".repeat(13));
+        let second = format!("C{}TAA", "A".repeat(16));
+        // Reverse-strand CDS with a one-base overlap, as in RefSeq
+        // GCF_000258025.1. Write the rows in the opposite order to translation.
+        let contig = reverse_complement(&second) + &reverse_complement(&first)[1..];
+        std::fs::write(&gff, format!(
+            "##gff-version 3\nctg\ttest\tCDS\t1\t20\t.\t-\t2\tID=split;Parent=g\nctg\ttest\tCDS\t20\t35\t.\t-\t0\tID=split;Parent=g\n##FASTA\n>ctg\n{contig}\n"
+        ))?;
+        let path = gff.to_str().unwrap();
+        let genes = crate::prokka::get_gene_list(path, 0, true, 11)?;
+        assert_eq!(genes.len(), 1);
+        assert_eq!(genes[0].annotation_id, "split");
+        assert_eq!(genes[0].dna_sequence, first + &second);
+
+        let node = NodeIndex::new(0);
+        let hits = search_gff_file(
+            path,
+            &GenomeSearch {
+                conflicts: vec![(node, "split")],
+                searches: Vec::new(),
+            },
+            &MergedSequences::default(),
+            0,
+            &RefindOptions {
+                search_radius: 0,
+                prop_match: 0.0,
+                pairwise_id_thresh: 0.0,
+                merge_id_thresh: 0.0,
+                remove_by_consensus: false,
+                only_valid_genes: false,
+                creation_order_ties: false,
+                verbose: false,
+            },
+            None,
+            &RefindCache::default(),
+        )?;
+        let loc = &hits.locations[&node];
+        assert_eq!((loc.start, loc.end), (0, 35));
+        Ok(())
+    }
+
+    #[test]
     fn origin_spanning_cds_does_not_abort_the_missing_gene_search() -> Result<()> {
         let dir = tempfile::TempDir::new()?;
         let gff = dir.path().join("isolate.gff");
@@ -1832,39 +1910,94 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_identical_windows_share_pending_alignment() {
+        let cache = AlignmentCache::new(1024 * 1024);
+        let started = std::sync::Barrier::new(2);
+        let calls = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                cache.get_or_align_hashed(0, (1, WindowFilter::Full), "ACTG", || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    started.wait();
+                    [None; 2]
+                })
+            });
+            started.wait();
+            cache.get_or_align_hashed(0, (1, WindowFilter::Full), "ACTG", || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                [None; 2]
+            });
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn alignment_cache_requires_exact_keys_and_evicts_within_budget() {
         let target = "ACTG";
         // Pure ACGT windows are charged at two bits per base.
         let budget = ALIGNMENT_ENTRY_OVERHEAD + target.len().div_ceil(4);
         let cache = AlignmentCache::new(ALIGNMENT_CACHE_SHARDS * budget);
-        let first = Some(RefindAlignment {
-            distance: 0,
-            start: 2,
-            end: 6,
-            terminal_insertions: 0,
-        });
-        assert_eq!(cache.get_or_align_hashed(0, 0, target, || first), first);
-        assert_eq!(cache.get_or_align_hashed(0, 0, "ACAG", || None), None);
-        assert_eq!(cache.get_or_align_hashed(0, 1, target, || None), None);
+        let strict = (0, WindowFilter::HighIdentity);
+        let other = (1, WindowFilter::HighIdentity);
+        let first = [
+            Some(RefindAlignment {
+                distance: 0,
+                start: 2,
+                end: 6,
+                terminal_insertions: 0,
+            }),
+            None,
+        ];
         assert_eq!(
-            cache.get_or_align_hashed(0, 0, target, || panic!("exact repeat should hit")),
+            cache.get_or_align_hashed(0, strict, target, || first),
+            first
+        );
+        assert_eq!(
+            cache.get_or_align_hashed(0, strict, "ACAG", || [None; 2]),
+            [None; 2]
+        );
+        assert_eq!(
+            cache.get_or_align_hashed(0, other, target, || [None; 2]),
+            [None; 2]
+        );
+        assert_eq!(
+            cache.get_or_align_hashed(0, (0, WindowFilter::Full), target, || [None; 2]),
+            [None; 2]
+        );
+        assert_eq!(
+            cache.get_or_align_hashed(0, strict, target, || panic!("exact repeat should hit")),
             first
         );
         // A second key on the same shard displaces the first, even for a
         // cached no-alignment result.
         let second_key = ALIGNMENT_CACHE_SHARDS as u64;
         assert_eq!(
-            cache.get_or_align_hashed(second_key, 1, target, || None),
-            None
+            cache.get_or_align_hashed(second_key, other, target, || [None; 2]),
+            [None; 2]
         );
         assert_eq!(
-            cache.get_or_align_hashed(second_key, 1, target, || panic!("None should hit")),
-            None
+            cache.get_or_align_hashed(second_key, other, target, || panic!("None should hit")),
+            [None; 2]
         );
         let state = cache.shards[0].lock();
         assert!(!state.windows.contains_key(&0));
         assert_eq!(state.charged_bytes, budget);
-        assert_eq!((state.hits, state.misses, state.evictions), (2, 4, 1));
+        assert_eq!((state.hits, state.misses, state.evictions), (2, 5, 1));
+    }
+
+    #[test]
+    fn repeated_alignment_survives_one_off_windows_within_the_same_budget() {
+        let charge = ALIGNMENT_ENTRY_OVERHEAD + 1;
+        let cache = AlignmentCache::new(2 * charge * ALIGNMENT_CACHE_SHARDS);
+        let query = (1, WindowFilter::HighIdentity);
+        let key = ALIGNMENT_CACHE_SHARDS as u64;
+        for id in [0, key, 0, 2 * key] {
+            cache.get_or_align_hashed(id, query, "ACGT", || [None; 2]);
+        }
+        cache.get_or_align_hashed(0, query, "ACGT", || panic!("repeat was evicted"));
+        let shard = cache.shards[0].lock();
+        assert!(!shard.windows.contains_key(&key));
+        assert_eq!(shard.charged_bytes, 2 * charge);
     }
 
     #[test]
@@ -1877,7 +2010,11 @@ mod tests {
             ("ATGAAATAG", "ATGAAA"),
             ("ATGAAATAG", "ATGAAATAGNNNNNNNNNNNNNNNNNNNNATGAAATAG"),
         ] {
-            let search = |cache: &RefindCache, prefix: &str, prop_match: f64, threshold: f64| {
+            let search = |cache: &RefindCache,
+                          prefix: &str,
+                          window: &str,
+                          prop_match: f64,
+                          threshold: f64| {
                 let contig = format!("{prefix}{window}CCCC");
                 let reverse = reverse_complement(&contig);
                 search_prepared(
@@ -1895,12 +2032,17 @@ mod tests {
                 )
             };
             assert_eq!(
-                search(&cached, "A", 0.2, 0.8),
-                search(&uncached, "A", 0.2, 0.8)
+                search(&cached, "A", window, 0.2, 0.8),
+                search(&uncached, "A", window, 0.2, 0.8)
             );
-            let expected = search(&uncached, "GGGG", 0.5, 0.98);
+            let expected = search(&uncached, "GGGG", window, 0.5, 0.98);
             assert!(expected.is_some());
-            assert_eq!(search(&cached, "GGGG", 0.5, 0.98), expected);
+            assert_eq!(search(&cached, "GGGG", window, 0.5, 0.98), expected);
+            let flipped = reverse_complement(window);
+            assert_eq!(
+                search(&cached, "GG", &flipped, 0.5, 0.98),
+                search(&uncached, "GG", &flipped, 0.5, 0.98)
+            );
         }
         let hits: usize = cached.alignments.shards.iter().map(|s| s.lock().hits).sum();
         assert!(hits >= 8);
@@ -1929,7 +2071,7 @@ mod tests {
                     } else {
                         "CCCCCCCCC"
                     },
-                    anchors: BTreeSet::from(["first", "last"]),
+                    anchors: Box::new(["first", "last"]),
                 })
                 .collect(),
         };
@@ -2250,10 +2392,7 @@ mod tests {
         ]);
         let searches = build_search_list(&graph, &ids)?;
         assert_eq!(searches[&0].searches.len(), 1);
-        assert_eq!(
-            searches[&0].searches[0].anchors,
-            BTreeSet::from(["first", "second"])
-        );
+        assert_eq!(&*searches[&0].searches[0].anchors, &["first", "second"]);
         assert_eq!(searches[&1].searches.len(), 1);
         Ok(())
     }
@@ -2350,7 +2489,7 @@ mod tests {
         let search = GeneSearch {
             node: petgraph::graph::NodeIndex::new(0),
             sequence: "ATGAAATAG",
-            anchors: BTreeSet::from(["far"]),
+            anchors: Box::new(["far"]),
         };
         let options = RefindOptions {
             search_radius: 20,
@@ -2379,7 +2518,7 @@ mod tests {
         let search = GeneSearch {
             node: petgraph::graph::NodeIndex::new(0),
             sequence: "ATGAAATAG",
-            anchors: BTreeSet::from(["far", "near"]),
+            anchors: Box::new(["far", "near"]),
         };
         let hits = search_gff_file(
             gff.to_str().unwrap(),
@@ -2409,7 +2548,7 @@ mod tests {
             &gff,
             "##gff-version 3\ncontig\ttest\tCDS\t1\t3\t.\t+\t0\tID=anchor\n##FASTA\n>contig\nATGAAATAG\n",
         )?;
-        let anchors = BTreeSet::from(["anchor"]);
+        let anchors: Box<[&str]> = Box::new(["anchor"]);
         let searches = vec![
             GeneSearch {
                 node: NodeIndex::new(4),

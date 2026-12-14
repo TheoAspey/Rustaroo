@@ -6,10 +6,12 @@ use crate::family_index::FamilyIndex;
 use crate::merge_nodes::{merge_node_in_creation_order, next_creation_order};
 use crate::network::Graph;
 use crate::network::{ordered_edges, GeneEdge, GeneNode};
+use crate::reference::fxhash;
 use anyhow::Result;
 use petgraph::graph::{EdgeIndex, NodeIndex};
-use petgraph::visit::{EdgeRef, NodeIndexable};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use petgraph::unionfind::UnionFind;
+use petgraph::visit::{EdgeRef, IntoEdgeReferences, NodeIndexable};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 pub fn clean_misassembly_edges(graph: &mut Graph<GeneNode, GeneEdge>, threshold: usize) {
@@ -70,7 +72,8 @@ pub fn mod_bfs_edges(
     depth_limit: Option<usize>,
 ) -> Vec<(NodeIndex, NodeIndex, usize)> {
     let mut scratch = BfsScratch::default();
-    mod_bfs_edges_with_scratch(graph, source, depth_limit, true, &mut scratch)
+    mod_bfs_edges_with_scratch(graph, source, depth_limit, true, &mut scratch);
+    scratch.edges
 }
 
 #[derive(Default)]
@@ -80,69 +83,98 @@ struct BfsScratch {
     queue: VecDeque<(NodeIndex, usize)>,
     edges: Vec<(NodeIndex, NodeIndex, usize)>,
     reached: Vec<NodeIndex>,
-    adjacency: Vec<Option<Vec<NodeIndex>>>,
+    adjacency: Option<Vec<Option<Vec<NodeIndex>>>>,
     edge_order: Vec<(u64, EdgeIndex, NodeIndex)>,
 }
 
 impl BfsScratch {
+    fn with_adjacency_cache() -> Self {
+        Self {
+            adjacency: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
+    fn start_walk(&mut self, bound: usize) {
+        self.queue.clear();
+        if self.visited_generation.len() < bound {
+            self.visited_generation.resize(bound, 0);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.visited_generation.fill(0);
+            self.generation = 1;
+        }
+    }
+
     fn invalidate_merge(&mut self, graph: &Graph<GeneNode, GeneEdge>, merged: NodeIndex) {
         // Only the merged node and the endpoints of its replacement edges
         // can have stale adjacency. A reused node slot is invalidated too.
         for node in std::iter::once(merged).chain(graph.neighbors(merged)) {
-            if let Some(entry) = self.adjacency.get_mut(node.index()) {
+            if let Some(entry) = self
+                .adjacency
+                .as_mut()
+                .and_then(|a| a.get_mut(node.index()))
+            {
                 *entry = None;
             }
         }
     }
 }
 
-fn mod_bfs_edges_with_scratch(
+fn mod_bfs_edges_with_scratch<'a>(
     graph: &Graph<GeneNode, GeneEdge>,
     source: NodeIndex,
     depth_limit: Option<usize>,
     record_edges: bool,
-    scratch: &mut BfsScratch,
-) -> Vec<(NodeIndex, NodeIndex, usize)> {
-    scratch.queue.clear();
+    scratch: &'a mut BfsScratch,
+) -> &'a [(NodeIndex, NodeIndex, usize)] {
+    let bound = graph.node_bound();
+    scratch.start_walk(bound);
     scratch.edges.clear();
     scratch.reached.clear();
-    if scratch.visited_generation.len() < graph.node_bound() {
-        scratch.visited_generation.resize(graph.node_bound(), 0);
-        scratch.adjacency.resize_with(graph.node_bound(), || None);
-    }
-    scratch.generation = scratch.generation.wrapping_add(1);
-    if scratch.generation == 0 {
-        scratch.visited_generation.fill(0);
-        scratch.generation = 1;
+    if let Some(cache) = &mut scratch.adjacency {
+        if cache.len() < bound {
+            cache.resize_with(bound, || None);
+        }
     }
     scratch.visited_generation[source.index()] = scratch.generation;
     let depth_limit = depth_limit.unwrap_or(graph.node_count());
     scratch.queue.push_back((source, depth_limit));
 
     while let Some((parent, depth_now)) = scratch.queue.pop_front() {
-        let neighbors = scratch.adjacency[parent.index()].get_or_insert_with(|| {
-            ordered_edges(graph, parent, &mut scratch.edge_order);
-            scratch
-                .edge_order
-                .iter()
-                .map(|&(_, _, node)| node)
-                .collect()
-        });
-        for &child in neighbors.iter() {
+        let mut discover = |child: NodeIndex| {
             if scratch.visited_generation[child.index()] != scratch.generation {
                 scratch.visited_generation[child.index()] = scratch.generation;
                 if record_edges {
                     scratch.edges.push((parent, child, depth_now));
+                } else {
+                    scratch.reached.push(child);
                 }
-                scratch.reached.push(child);
                 if depth_now > 1 {
                     scratch.queue.push_back((child, depth_now - 1));
                 }
             }
+        };
+        if let Some(cache) = &mut scratch.adjacency {
+            let neighbors = cache[parent.index()].get_or_insert_with(|| {
+                ordered_edges(graph, parent, &mut scratch.edge_order);
+                scratch
+                    .edge_order
+                    .iter()
+                    .map(|&(_, _, node)| node)
+                    .collect()
+            });
+            neighbors.iter().copied().for_each(discover);
+        } else {
+            ordered_edges(graph, parent, &mut scratch.edge_order);
+            for &(_, _, child) in &scratch.edge_order {
+                discover(child);
+            }
         }
     }
 
-    scratch.edges.clone()
+    &scratch.edges
 }
 
 #[cfg(test)]
@@ -251,7 +283,7 @@ mod bfs_tests {
                 },
             );
         }
-        let mut scratch = BfsScratch::default();
+        let mut scratch = BfsScratch::with_adjacency_cache();
         mod_bfs_edges_with_scratch(&graph, shared, Some(1), false, &mut scratch);
         assert_eq!(scratch.reached, [first, second]);
 
@@ -380,8 +412,8 @@ fn node_member_centroids<C: CentroidLookup>(
     node: NodeIndex,
     seqid_to_centroid: &C,
     index: &FamilyIndex,
-) -> Result<HashMap<usize, HashSet<usize>>> {
-    let mut members = HashMap::<usize, HashSet<usize>>::new();
+) -> Result<Box<[(usize, usize)]>> {
+    let mut members = Vec::with_capacity(graph[node].seq_ids.len());
     for seq_id in &graph[node].seq_ids {
         let member = crate::network::genome_prefix(seq_id).parse::<usize>()?;
         let centroid = if seq_id.contains("refound") {
@@ -395,9 +427,11 @@ fn node_member_centroids<C: CentroidLookup>(
             .centroid_to_index
             .get(centroid)
             .ok_or_else(|| anyhow::anyhow!("Missing indexed centroid {}", centroid))?;
-        members.entry(member).or_default().insert(*centroid_index);
+        members.push((member, *centroid_index));
     }
-    Ok(members)
+    members.sort_unstable();
+    members.dedup();
+    Ok(members.into_boxed_slice())
 }
 
 pub fn collapse_families_indexed<C: CentroidLookup>(
@@ -410,23 +444,31 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
     outlier_support: f64,
 ) -> Result<()> {
     let mut next_order = next_creation_order(graph);
-    // Per-node member -> centroid-index sets are independent, so they are
-    // built in parallel; results (and the first error, in node order) are
-    // taken in the same order as the original serial loop.
-    let nodes: Vec<NodeIndex> = graph.node_indices().collect();
-    let built: Vec<Result<HashMap<usize, HashSet<usize>>>> = {
+    let mut node_members = vec![Box::<[(usize, usize)]>::default(); graph.node_bound()];
+    {
         use rayon::prelude::*;
         let graph = &*graph;
-        nodes
-            .par_iter()
-            .map(|&node| node_member_centroids(graph, node, seqid_to_centroid, index))
-            .collect()
-    };
-    let mut node_members: HashMap<NodeIndex, HashMap<usize, HashSet<usize>>> = HashMap::new();
-    for (node, members) in nodes.into_iter().zip(built) {
-        node_members.insert(node, members?);
+        let error = node_members
+            .par_iter_mut()
+            .enumerate()
+            .find_map_first(|(i, slot)| {
+                let node = NodeIndex::new(i);
+                graph.node_weight(node)?;
+                match node_member_centroids(graph, node, seqid_to_centroid, index) {
+                    Ok(members) => {
+                        *slot = members;
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
+            });
+        if let Some(error) = error {
+            return Err(error);
+        }
     }
-    let mut bfs_scratch = BfsScratch::default();
+    let mut bfs_scratch = BfsScratch::with_adjacency_cache();
+    let mut components = crate::family_index::ClusterScratch::default();
+    let mut member_counts = fxhash::HashMap::<usize, usize>::default();
 
     for &depth in depths {
         let depth_started = Instant::now();
@@ -434,10 +476,11 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
             println!("Processing depth: {}", depth);
         }
 
-        let mut search_space: BTreeSet<_> = graph
+        let mut search_space: Vec<_> = graph
             .node_indices()
             .map(|node| logical_node_key(graph, node))
             .collect();
+        search_space.sort_unstable();
         let mut iteration_num = 1;
 
         while !search_space.is_empty() {
@@ -450,11 +493,13 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
             let mut neighborhood_nodes = 0usize;
             let mut merges = 0usize;
 
-            let temp_node_list: Vec<_> = search_space.iter().copied().collect();
-            let mut removed_nodes = HashSet::new();
-
-            for key @ (_, node) in temp_node_list {
-                if removed_nodes.contains(&node) || graph.node_weight(node).is_none() {
+            // Only new merges enter the next round, already in creation order.
+            // A recycled graph slot cannot stand in for its previous occupant.
+            for (order, node) in std::mem::take(&mut search_space) {
+                if graph
+                    .node_weight(node)
+                    .is_none_or(|n| n.creation_order != order)
+                {
                     continue;
                 }
 
@@ -464,10 +509,6 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
                     .map(|edge| if edge.source() == edge.target() { 2 } else { 1 })
                     .sum();
                 if degree <= 2 {
-                    if !removed_nodes.contains(&node) {
-                        search_space.remove(&key);
-                    }
-                    removed_nodes.insert(node);
                     continue;
                 }
                 centers_examined += 1;
@@ -478,43 +519,31 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
                 neighbours.push(node);
                 neighborhood_nodes += neighbours.len();
 
-                let clusters = index.clusters(graph, &neighbours)?;
+                let clusters = index.mergeable_clusters(graph, &neighbours, &mut components)?;
                 bfs_scratch.reached = neighbours;
 
                 for cluster in clusters {
-                    if cluster.len() <= 1 {
-                        continue;
-                    }
-
-                    // Check for conflicts (same genome in multiple nodes)
-                    let mut seen = HashSet::new();
-                    let mut no_conflict = true;
-
+                    member_counts.clear();
+                    let mut singletons = 0usize;
                     for &n in &cluster {
-                        if graph.node_weight(n).is_none() {
-                            no_conflict = false;
-                            break;
-                        }
                         for &member in &graph[n].members {
-                            if seen.contains(&member) {
-                                no_conflict = false;
-                                break;
+                            let count = member_counts.entry(member).or_default();
+                            match *count {
+                                0 => singletons += 1,
+                                1 => singletons -= 1,
+                                _ => {}
                             }
-                            seen.insert(member);
-                        }
-                        if !no_conflict {
-                            break;
+                            *count += 1;
                         }
                     }
 
-                    if no_conflict {
+                    if singletons == member_counts.len() {
                         merges += 1;
                         let merged = merge_family_cluster(
                             graph,
                             &cluster,
                             &mut node_members,
                             &mut search_space,
-                            &mut removed_nodes,
                             &mut next_order,
                             !dna,
                         )?;
@@ -522,20 +551,13 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
                     } else {
                         let mut cluster = cluster;
                         cluster.sort_by_key(|&node| std::cmp::Reverse(graph[node].size));
-                        let mut member_counts = HashMap::<usize, usize>::new();
-                        for &node in &cluster {
-                            for &member in &graph[node].members {
-                                *member_counts.entry(member).or_default() += 1;
-                            }
-                        }
-                        let singleton_fraction =
-                            member_counts.values().filter(|&&count| count == 1).count() as f64
-                                / member_counts.len().max(1) as f64;
+                        let singleton_fraction = singletons as f64 / member_counts.len() as f64;
                         while !cluster.is_empty() {
                             let first = cluster[0];
-                            let mut subset = vec![first];
-                            for &second in &cluster[1..] {
-                                if graph[first].members.is_disjoint(&graph[second].members)
+                            let mut subset = Vec::new();
+                            cluster.retain(|&second| {
+                                if first == second
+                                    || graph[first].members.is_disjoint(&graph[second].members)
                                     || (singleton_fraction >= outlier_support
                                         && split_gene_merge_allowed(
                                             graph,
@@ -546,32 +568,29 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
                                         ))
                                 {
                                     subset.push(second);
+                                    false
+                                } else {
+                                    true
                                 }
-                            }
+                            });
                             if subset.len() > 1 {
-                                for component in index.clusters(graph, &subset)? {
-                                    if component.len() > 1 {
-                                        merges += 1;
-                                        let merged = merge_family_cluster(
-                                            graph,
-                                            &component,
-                                            &mut node_members,
-                                            &mut search_space,
-                                            &mut removed_nodes,
-                                            &mut next_order,
-                                            !dna,
-                                        )?;
-                                        bfs_scratch.invalidate_merge(graph, merged);
-                                    }
+                                for component in
+                                    index.mergeable_clusters(graph, &subset, &mut components)?
+                                {
+                                    merges += 1;
+                                    let merged = merge_family_cluster(
+                                        graph,
+                                        &component,
+                                        &mut node_members,
+                                        &mut search_space,
+                                        &mut next_order,
+                                        !dna,
+                                    )?;
+                                    bfs_scratch.invalidate_merge(graph, merged);
                                 }
                             }
-                            let subset: HashSet<_> = subset.into_iter().collect();
-                            cluster.retain(|node| !subset.contains(node));
                         }
                     }
-                }
-                if !removed_nodes.contains(&node) {
-                    search_space.remove(&key);
                 }
             }
 
@@ -584,10 +603,6 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
                 merges,
                 iteration_started.elapsed().as_secs_f64()
             );
-
-            if removed_nodes.is_empty() {
-                break;
-            }
         }
 
         log::debug!(
@@ -603,27 +618,24 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
 fn merge_family_cluster(
     graph: &mut Graph<GeneNode, GeneEdge>,
     cluster: &[NodeIndex],
-    node_members: &mut HashMap<NodeIndex, HashMap<usize, HashSet<usize>>>,
-    search_space: &mut BTreeSet<(usize, NodeIndex)>,
-    removed_nodes: &mut HashSet<NodeIndex>,
+    node_members: &mut Vec<Box<[(usize, usize)]>>,
+    search_space: &mut Vec<(usize, NodeIndex)>,
     next_order: &mut usize,
     multi_centroid: bool,
 ) -> Result<NodeIndex> {
-    let mut members = HashMap::<usize, HashSet<usize>>::new();
+    let capacity = cluster.iter().map(|n| node_members[n.index()].len()).sum();
+    let mut members = Vec::with_capacity(capacity);
     for node in cluster {
-        if let Some(mapping) = node_members.remove(node) {
-            for (member, centroids) in mapping {
-                members.entry(member).or_default().extend(centroids);
-            }
-        }
-        search_space.remove(&logical_node_key(graph, *node));
-        removed_nodes.insert(*node);
+        members.extend_from_slice(&std::mem::take(&mut node_members[node.index()]));
     }
     let new_node = merge_node_in_creation_order(graph, cluster, next_order, multi_centroid)?;
-    node_members.insert(new_node, members);
-    search_space.insert(logical_node_key(graph, new_node));
-    // Reused slots must not be processed as the old node in this iteration's snapshot.
-    removed_nodes.insert(new_node);
+    members.sort_unstable();
+    members.dedup();
+    if new_node.index() >= node_members.len() {
+        node_members.resize_with(new_node.index() + 1, Default::default);
+    }
+    node_members[new_node.index()] = members.into_boxed_slice();
+    search_space.push(logical_node_key(graph, new_node));
     Ok(new_node)
 }
 
@@ -634,7 +646,7 @@ fn logical_node_key(graph: &Graph<GeneNode, GeneEdge>, node: NodeIndex) -> (usiz
 fn split_gene_merge_allowed(
     graph: &Graph<GeneNode, GeneEdge>,
     index: &FamilyIndex,
-    node_members: &HashMap<NodeIndex, HashMap<usize, HashSet<usize>>>,
+    node_members: &[Box<[(usize, usize)]>],
     first: NodeIndex,
     second: NodeIndex,
 ) -> bool {
@@ -661,10 +673,18 @@ fn split_gene_merge_allowed(
             }
         }
     }
-    for member in graph[first].members.intersection(&graph[second].members) {
-        for first_centroid in &node_members[&first][member] {
-            for second_centroid in &node_members[&second][member] {
-                if index.close[*first_centroid].contains(second_centroid) {
+    fn member_span(pairs: &[(usize, usize)], member: usize) -> &[(usize, usize)] {
+        let start = pairs.partition_point(|&(m, _)| m < member);
+        let end = start + pairs[start..].partition_point(|&(m, _)| m == member);
+        assert!(start != end, "Graph member missing from node sequence IDs");
+        &pairs[start..end]
+    }
+    for &member in graph[first].members.intersection(&graph[second].members) {
+        let a = member_span(&node_members[first.index()], member);
+        let b = member_span(&node_members[second.index()], member);
+        for &(_, first_centroid) in a {
+            for (_, second_centroid) in b {
+                if index.close[first_centroid].contains(second_centroid) {
                     return false;
                 }
             }
@@ -678,20 +698,41 @@ pub fn collapse_paralogs(
     graph: &mut Graph<GeneNode, GeneEdge>,
     centroid_context: &HashMap<String, Vec<(NodeIndex, usize)>>,
 ) -> Result<()> {
+    collapse_paralogs_with(graph, centroid_context, |_, _| {})
+}
+
+pub(crate) fn collapse_paralogs_with(
+    graph: &mut Graph<GeneNode, GeneEdge>,
+    centroid_context: &HashMap<String, Vec<(NodeIndex, usize)>>,
+    mut prepare: impl FnMut(&mut Graph<GeneNode, GeneEdge>, &[(NodeIndex, usize)]),
+) -> Result<()> {
     let mut next_order = next_creation_order(graph);
     let mut ordered_contexts: Vec<_> = centroid_context.iter().collect();
-    ordered_contexts.sort_by_key(|(_, contexts)| {
+    ordered_contexts.sort_by_cached_key(|(_, contexts)| {
         contexts
             .iter()
             .map(|&(node, _)| logical_node_key(graph, node))
             .min()
     });
+    let mut scratch = BfsScratch::default();
+    // Contexts refer to original copies only. Contraction preserves every
+    // external edge, so connectivity can only grow, even when slots are reused.
+    let mut components = UnionFind::<u32>::new(graph.node_bound());
+    for edge in graph.edge_references() {
+        components.union(edge.source().index() as u32, edge.target().index() as u32);
+    }
+    let mut walks = 0usize;
+    let mut unreachable = 0usize;
     for (_, contexts) in ordered_contexts {
+        prepare(graph, contexts);
         let mut contexts = contexts.clone();
         contexts.sort_unstable_by_key(|&(node, member)| (logical_node_key(graph, node), member));
         let mut member_paralogs = BTreeMap::<usize, Vec<NodeIndex>>::new();
         for &(node, member) in &contexts {
             member_paralogs.entry(member).or_default().push(node);
+        }
+        if member_paralogs.len() < 2 {
+            continue;
         }
         let Some((reference_member, references)) = paralog_reference(graph, &member_paralogs)
         else {
@@ -702,41 +743,91 @@ pub fn collapse_paralogs(
             .iter()
             .map(|_| BTreeSet::from([reference_member]))
             .collect();
-        let targets: BTreeSet<_> = contexts
+        let mut targets = fxhash::HashMap::default();
+        let mut per_component = fxhash::HashMap::<u32, usize>::default();
+        let mut limits = Vec::new();
+        let mut seen = fxhash::HashMap::<usize, usize>::default();
+        for &(node, member) in &contexts {
+            if member != reference_member {
+                let rank = seen.entry(member).or_default();
+                *rank += 1;
+                let slot = *targets.entry(node).or_insert_with(|| {
+                    let root = components.find_mut(node.index() as u32);
+                    *per_component.entry(root).or_default() += 1;
+                    limits.push(*rank);
+                    limits.len() - 1
+                });
+                limits[slot] = limits[slot].max(*rank);
+            }
+        }
+        let mut distances = vec![BinaryHeap::new(); targets.len()];
+        if member_paralogs
             .iter()
-            .filter_map(|&(node, member)| (member != reference_member).then_some(node))
-            .collect();
-        let distances: Vec<_> = references
-            .iter()
-            .map(|&reference| graph_distances(graph, reference, &targets))
-            .collect();
-        let reference_contexts: Vec<_> = references
-            .iter()
-            .map(|&reference| weighted_context(graph, reference))
-            .collect();
+            .all(|(&m, copies)| m == reference_member || copies.len() == 1)
+        {
+            // No target can use a reference already occupied by its own genome.
+            // Seeding in reference order breaks equal-distance ties as before.
+            let reachable: usize = references
+                .iter()
+                .filter_map(|node| per_component.remove(&components.find_mut(node.index() as u32)))
+                .sum();
+            unreachable += targets.len() - reachable;
+            walks += usize::from(reachable != 0);
+            walk_targets(
+                graph,
+                references,
+                &targets,
+                reachable,
+                &mut scratch,
+                |slot, cluster, d| {
+                    distances[slot].push((d, cluster));
+                },
+            );
+        } else {
+            for (cluster, reference) in references.iter().enumerate() {
+                let root = components.find_mut(reference.index() as u32);
+                let reachable = per_component.get(&root).copied().unwrap_or(0);
+                unreachable += targets.len() - reachable;
+                walks += usize::from(reachable != 0);
+                walk_targets(
+                    graph,
+                    std::slice::from_ref(reference),
+                    &targets,
+                    reachable,
+                    &mut scratch,
+                    |slot, _, d| {
+                        // At copy k, at most k-1 references are occupied by
+                        // this genome. Keep its k closest (distance, order) pairs.
+                        let nearest = &mut distances[slot];
+                        if nearest.len() < limits[slot] {
+                            nearest.push((d, cluster));
+                        } else if nearest.peek().is_some_and(|&worst| (d, cluster) < worst) {
+                            *nearest.peek_mut().unwrap() = (d, cluster);
+                        }
+                    },
+                );
+            }
+        }
+        let mut reference_contexts = vec![None; references.len()];
         for &(node, member) in &contexts {
             if member == reference_member {
                 continue;
             }
-            let mut best = None;
-            let mut best_distance = usize::MAX;
-            for (cluster, distance) in distances.iter().enumerate() {
-                if !members[cluster].contains(&member) {
-                    if let Some(&distance) = distance.get(&node) {
-                        if distance < best_distance {
-                            best_distance = distance;
-                            best = Some(cluster);
-                        }
-                    }
-                }
-            }
+            let mut best = distances[targets[&node]]
+                .iter()
+                .filter(|&&(_, cluster)| !members[cluster].contains(&member))
+                .min()
+                .map(|&(_, cluster)| cluster);
             if best.is_none() {
-                let context = weighted_context(graph, node);
+                let context = weighted_context(graph, node, &mut scratch);
                 let mut best_score = f64::NEG_INFINITY;
-                for (cluster, reference) in reference_contexts.iter().enumerate() {
+                for (cluster, cached) in reference_contexts.iter_mut().enumerate() {
                     if members[cluster].contains(&member) {
                         continue;
                     }
+                    let reference = cached.get_or_insert_with(|| {
+                        weighted_context(graph, references[cluster], &mut scratch)
+                    });
                     let score: f64 = context
                         .iter()
                         .filter_map(|(centroid, &depth)| {
@@ -760,9 +851,15 @@ pub fn collapse_paralogs(
         for cluster in clusters {
             if cluster.len() > 1 {
                 merge_node_in_creation_order(graph, &cluster, &mut next_order, true)?;
+                for node in &cluster[1..] {
+                    components.union(cluster[0].index() as u32, node.index() as u32);
+                }
             }
         }
     }
+    log::info!(
+        "Paralog assignment: {walks} graph walks, {unreachable} unreachable targets skipped"
+    );
     Ok(())
 }
 
@@ -782,36 +879,60 @@ fn paralog_reference<'a>(
         .map(|(&member, occurrences)| (member, occurrences.as_slice()))
 }
 
-fn graph_distances(
+fn walk_targets(
     graph: &Graph<GeneNode, GeneEdge>,
-    source: NodeIndex,
-    targets: &BTreeSet<NodeIndex>,
-) -> HashMap<NodeIndex, usize> {
-    let mut distances = HashMap::from([(source, 0usize)]);
-    let mut queue = VecDeque::from([source]);
-    let mut remaining = targets.len() - usize::from(targets.contains(&source));
-    while let Some(node) = queue.pop_front() {
-        if remaining == 0 {
-            break;
+    sources: &[NodeIndex],
+    targets: &fxhash::HashMap<NodeIndex, usize>,
+    mut remaining: usize,
+    scratch: &mut BfsScratch,
+    mut found: impl FnMut(usize, usize, usize),
+) {
+    if remaining == 0 {
+        return;
+    }
+    scratch.start_walk(graph.node_bound());
+    for (cluster, &node) in sources.iter().enumerate() {
+        if scratch.visited_generation[node.index()] == scratch.generation {
+            continue;
         }
-        let distance = distances[&node] + 1;
-        for neighbor in graph.neighbors(node) {
-            if let std::collections::hash_map::Entry::Vacant(entry) = distances.entry(neighbor) {
-                entry.insert(distance);
-                queue.push_back(neighbor);
-                if targets.contains(&neighbor) {
-                    remaining -= 1;
+        scratch.visited_generation[node.index()] = scratch.generation;
+        scratch.queue.push_back((node, cluster));
+        if let Some(&slot) = targets.get(&node) {
+            found(slot, cluster, 0);
+            remaining -= 1;
+        }
+    }
+    let mut distance = 0;
+    while remaining > 0 && !scratch.queue.is_empty() {
+        distance += 1;
+        for _ in 0..scratch.queue.len() {
+            let (node, cluster) = scratch.queue.pop_front().unwrap();
+            for child in graph.neighbors(node) {
+                let mark = &mut scratch.visited_generation[child.index()];
+                if *mark != scratch.generation {
+                    *mark = scratch.generation;
+                    if let Some(&slot) = targets.get(&child) {
+                        found(slot, cluster, distance);
+                        remaining -= 1;
+                        if remaining == 0 {
+                            return;
+                        }
+                    }
+                    scratch.queue.push_back((child, cluster));
                 }
             }
         }
     }
-    distances
 }
 
-fn weighted_context(graph: &Graph<GeneNode, GeneEdge>, node: NodeIndex) -> BTreeMap<String, usize> {
+fn weighted_context<'a>(
+    graph: &'a Graph<GeneNode, GeneEdge>,
+    node: NodeIndex,
+    scratch: &mut BfsScratch,
+) -> BTreeMap<&'a str, usize> {
     let mut context = BTreeMap::new();
-    for (_, neighbor, depth) in mod_bfs_edges(graph, node, Some(5)) {
-        context.insert(graph[neighbor].centroid[0].clone(), depth);
+    for &(_, neighbor, depth) in mod_bfs_edges_with_scratch(graph, node, Some(5), true, scratch) {
+        context.insert(graph[neighbor].centroid[0].as_str(), depth);
     }
     context
 }
@@ -901,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn limited_distances_match_full_bfs_for_reachable_and_unreachable_targets() {
+    fn target_walk_matches_independent_shortest_paths_and_reference_order() {
         let mut graph = Graph::default();
         let nodes: Vec<_> = (0..8)
             .map(|_| graph.add_node(GeneNode::default()))
@@ -917,20 +1038,129 @@ mod tests {
                 },
             );
         }
-        let all: BTreeSet<_> = nodes.iter().copied().collect();
-        for source in &nodes {
-            let full = graph_distances(&graph, *source, &all);
-            for targets in [
-                BTreeSet::new(),
-                BTreeSet::from([nodes[2], nodes[3]]),
-                BTreeSet::from([nodes[0], nodes[7]]),
-            ] {
-                let limited = graph_distances(&graph, *source, &targets);
-                for target in targets {
-                    assert_eq!(limited.get(&target), full.get(&target));
+        let mut scratch = BfsScratch::default();
+        for sources in [
+            vec![nodes[3]],
+            vec![nodes[4], nodes[1]],
+            vec![nodes[1], nodes[4]],
+        ] {
+            let full: Vec<_> = sources
+                .iter()
+                .map(|&s| petgraph::algo::dijkstra(&graph, s, None, |_| 1usize))
+                .collect();
+            for selected in [vec![], vec![nodes[2]], nodes.clone()] {
+                let targets = selected
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(i, n)| (n, i))
+                    .collect();
+                let mut hits = vec![None; selected.len()];
+                walk_targets(
+                    &graph,
+                    &sources,
+                    &targets,
+                    selected.len(),
+                    &mut scratch,
+                    |slot, r, d| {
+                        assert_eq!(hits[slot].replace((d, r)), None);
+                    },
+                );
+                for (i, n) in selected.iter().enumerate() {
+                    let expected = full
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(r, ds)| ds.get(n).map(|&d| (d, r)))
+                        .min();
+                    assert_eq!(hits[i], expected);
                 }
             }
         }
+    }
+
+    #[test]
+    fn later_families_can_traverse_a_previous_cross_component_merge() -> Result<()> {
+        let mut graph = Graph::default();
+        let mut add = |family: &str, member| {
+            let order = graph.node_count();
+            graph.add_node(GeneNode {
+                creation_order: order,
+                size: 1,
+                centroid: vec![family.into()],
+                seq_ids: HashSet::from([order.to_string()]),
+                members: BTreeSet::from([member]),
+                dna: vec!["AAA".into()],
+                protein: vec!["K".into()],
+                ..Default::default()
+            })
+        };
+        let left = add("bridge", 0);
+        let right = add("bridge", 1);
+        let isolated = add("query", 0);
+        let reachable = add("query", 0);
+        let target = add("query", 1);
+        let path: Vec<_> = (0..6).map(|i| add(&format!("link{i}"), 1)).collect();
+        graph.add_edge(reachable, left, GeneEdge::default());
+        let mut previous = right;
+        for node in path.into_iter().chain([target]) {
+            graph.add_edge(previous, node, GeneEdge::default());
+            previous = node;
+        }
+        let contexts = HashMap::from([
+            ("bridge".into(), vec![(left, 0), (right, 1)]),
+            (
+                "query".into(),
+                vec![(isolated, 0), (reachable, 0), (target, 1)],
+            ),
+        ]);
+        collapse_paralogs(&mut graph, &contexts)?;
+        assert!(graph.node_weight(isolated).is_some());
+        assert!(graph
+            .node_weights()
+            .any(|n| n.seq_ids == HashSet::from(["3".into(), "4".into()])));
+        Ok(())
+    }
+
+    #[test]
+    fn paralog_assignment_preserves_conflicts_fallback_and_merge_order() -> Result<()> {
+        let mut graph = Graph::default();
+        let mut add = |order: usize, member, centroid: &str| {
+            graph.add_node(GeneNode {
+                size: 1,
+                creation_order: order,
+                members: BTreeSet::from([member]),
+                seq_ids: HashSet::from([order.to_string()]),
+                centroid: vec![centroid.into()],
+                dna: vec!["AAA".into()],
+                protein: vec!["K".into()],
+                ..Default::default()
+            })
+        };
+        let a = add(0, 0, "p");
+        let b = add(1, 0, "p");
+        let x = add(2, 1, "p");
+        let y = add(3, 1, "p");
+        let z = add(4, 2, "p");
+        let marker = add(5, 0, "marker");
+        let other_marker = add(6, 2, "marker");
+        for (u, v) in [(a, x), (x, b), (y, a), (b, marker), (z, other_marker)] {
+            graph.add_edge(u, v, GeneEdge::default());
+        }
+        let contexts = HashMap::from([("p".into(), vec![(z, 2), (b, 0), (y, 1), (a, 0), (x, 1)])]);
+        collapse_paralogs(&mut graph, &contexts)?;
+        // x ties and takes a; y must take b despite being closer to a.
+        // Unreachable z matches b's one-hop marker, not a's three-hop marker.
+        let merged: BTreeMap<_, _> = graph
+            .node_weights()
+            .filter(|n| n.creation_order > 6)
+            .map(|n| (n.creation_order, n.seq_ids.clone()))
+            .collect();
+        assert_eq!(merged[&7], HashSet::from(["0".into(), "2".into()]));
+        assert_eq!(
+            merged[&8],
+            HashSet::from(["1".into(), "3".into(), "4".into()])
+        );
+        Ok(())
     }
 
     #[test]

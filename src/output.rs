@@ -170,6 +170,12 @@ pub fn generate_roary_gene_presence_absence<M: StringLookup>(
     // Pass 2: stream one family row at a time using a single reusable row buffer.
     let mut pres_abs = vec![String::new(); isolates.len()];
     let mut touched = Vec::with_capacity(isolates.len());
+    let mut csv_cells = Vec::new();
+    let mut binary_cells = b"\t0".repeat(isolates.len());
+    if isolates.is_empty() {
+        binary_cells.push(b'\t');
+    }
+    binary_cells.push(b'\n');
 
     for (_size, frag, node_idx) in order {
         let node = &graph[node_idx];
@@ -221,34 +227,28 @@ pub fn generate_roary_gene_presence_absence<M: StringLookup>(
             max_len,
             avg_len,
         )?;
+        csv_cells.clear();
         for cell in &pres_abs {
-            roary_file.write_all(b",")?;
-            roary_file.write_all(cell.as_bytes())?;
+            csv_cells.push(b',');
+            csv_cells.extend_from_slice(cell.as_bytes());
         }
-        roary_file.write_all(b"\n")?;
+        csv_cells.push(b'\n');
+        roary_file.write_all(&csv_cells)?;
 
         write!(
             csv_file,
             "{},{},{}",
             gene_name, node.annotation, node.description
         )?;
-        for cell in &pres_abs {
-            csv_file.write_all(b",")?;
-            csv_file.write_all(cell.as_bytes())?;
-        }
-        csv_file.write_all(b"\n")?;
+        csv_file.write_all(&csv_cells)?;
 
         rtab_file.write_all(gene_name.as_bytes())?;
-        if isolates.is_empty() {
-            rtab_file.write_all(b"\t\n")?;
-        } else {
-            for cell in &pres_abs {
-                rtab_file.write_all(if cell.is_empty() { b"\t0" } else { b"\t1" })?;
-            }
-            rtab_file.write_all(b"\n")?;
+        for &idx in &touched {
+            binary_cells[2 * idx + 1] = b'1';
         }
-
+        rtab_file.write_all(&binary_cells)?;
         for idx in touched.drain(..) {
+            binary_cells[2 * idx + 1] = b'0';
             pres_abs[idx].clear();
         }
     }

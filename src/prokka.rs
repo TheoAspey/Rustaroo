@@ -21,6 +21,99 @@ pub struct GeneRecord {
     pub protein_sequence: String,
 }
 
+struct CdsPart<'a> {
+    start: usize,
+    end: usize,
+    phase: &'a str,
+}
+
+pub(crate) struct GffCds<'a> {
+    pub id: Option<&'a str>,
+    pub seqid: &'a str,
+    pub start: usize,
+    pub end: usize,
+    pub strand: &'a str,
+    attributes: &'a str,
+    parts: Vec<CdsPart<'a>>,
+}
+
+fn attribute<'a>(attributes: &'a str, prefix: &str) -> Option<&'a str> {
+    attributes
+        .split(';')
+        .find_map(|attr| attr.trim().strip_prefix(prefix))
+}
+
+// GFF3 permits one discontinuous feature to occupy several rows with the same ID.
+pub(crate) fn gff_cds(section: &str, strict_columns: bool) -> Result<Vec<GffCds<'_>>> {
+    let mut features: Vec<GffCds<'_>> = Vec::new();
+    let mut by_id = HashMap::new();
+    for line in section.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<_> = line.split('\t').collect();
+        if strict_columns && fields.len() != 9 {
+            anyhow::bail!("Invalid GFF annotation");
+        }
+        if fields.len() < 9 || fields[2] != "CDS" {
+            continue;
+        }
+        let start = fields[3].parse().context("Invalid GFF start coordinate")?;
+        let end = fields[4].parse().context("Invalid GFF end coordinate")?;
+        let id = attribute(fields[8], "ID=");
+        if start == 0 || end < start {
+            anyhow::bail!(
+                "Out-of-range GFF coordinates {}..{} for annotation {}",
+                start,
+                end,
+                id.unwrap_or("")
+            );
+        }
+        let part = CdsPart {
+            start,
+            end,
+            phase: fields[7],
+        };
+        if let Some(id) = id {
+            let index = *by_id.entry(id).or_insert(features.len());
+            if let Some(cds) = features.get_mut(index) {
+                if cds.seqid != fields[0]
+                    || cds.strand != fields[6]
+                    || attribute(cds.attributes, "Parent=") != attribute(fields[8], "Parent=")
+                    || cds.parts.iter().any(|p| (p.start, p.end) == (start, end))
+                {
+                    anyhow::bail!(
+                        "Duplicate GFF annotation ID {} with conflicting CDS rows",
+                        id
+                    );
+                }
+                cds.start = cds.start.min(start);
+                cds.end = cds.end.max(end);
+                cds.parts.push(part);
+                continue;
+            }
+        }
+        features.push(GffCds {
+            id,
+            seqid: fields[0],
+            start,
+            end,
+            strand: fields[6],
+            attributes: fields[8],
+            parts: vec![part],
+        });
+    }
+    for cds in &mut features {
+        if cds.parts.len() > 1 {
+            cds.parts.sort_unstable_by_key(|part| part.start);
+            if cds.strand == "-" {
+                cds.parts.reverse();
+            }
+        }
+    }
+    Ok(features)
+}
+
 /// Translate DNA to protein using bacterial codon table
 pub fn translate(dna: &str, table: usize) -> String {
     // ASCII input (all real DNA) takes a byte-level path with exactly the same
@@ -297,31 +390,9 @@ pub fn get_gene_list(
     let mut scaffold_genes: BTreeMap<String, Vec<(usize, GeneRecord)>> = BTreeMap::new();
     let mut scaffold_order = Vec::new();
 
-    for line in gff_section.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 9 {
-            continue;
-        }
-
-        let feature_type = fields[2];
-        if feature_type != "CDS" {
-            continue;
-        }
-
-        let seqid = fields[0];
-        let start: usize = fields[3].parse().context("Invalid GFF start coordinate")?;
-        let end: usize = fields[4].parse().context("Invalid GFF end coordinate")?;
-        let strand = fields[6];
-        let frame = fields[7];
-        let attributes = fields[8];
-
-        // Check frame
-        if frame != "0" {
+    for cds in gff_cds(gff_section, false)? {
+        let (seqid, start, end) = (cds.seqid, cds.start, cds.end);
+        if cds.parts[0].phase != "0" {
             if filter_seqs {
                 continue;
             } else {
@@ -330,15 +401,13 @@ pub fn get_gene_list(
         }
 
         // Parse attributes
-        let mut gene_id = String::new();
+        let gene_id = cds.id.unwrap_or_default().to_owned();
         let mut gene_name = String::new();
         let mut product = String::new();
 
-        for attr in attributes.split(';') {
+        for attr in cds.attributes.split(';') {
             let attr = attr.trim();
-            if attr.starts_with("ID=") {
-                gene_id = attr[3..].to_string();
-            } else if attr.starts_with("gene=") {
+            if attr.starts_with("gene=") {
                 gene_name = attr[5..].to_string();
             } else if attr.starts_with("product=") {
                 product = attr[8..].to_string();
@@ -373,18 +442,28 @@ pub fn get_gene_list(
             );
             continue;
         }
-        if start == 0 || end < start {
-            anyhow::bail!(
-                "GFF gene {} has out-of-range coordinates {}..{}",
-                gene_id,
-                start,
-                end
-            );
+        let mut gene_seq = String::new();
+        let mut valid_phase = true;
+        for part in &cds.parts {
+            // Internal phases describe the codon crossing a junction; its bases
+            // are retained, including any overlap specified by a frameshift CDS.
+            let expected_phase = ["0", "2", "1"][gene_seq.len() % 3];
+            if part.phase != expected_phase {
+                valid_phase = false;
+                break;
+            }
+            let segment = &scaffold_seq[part.start - 1..part.end];
+            if cds.strand == "-" {
+                gene_seq.push_str(&reverse_complement(segment));
+            } else {
+                gene_seq.push_str(segment);
+            }
         }
-        let mut gene_seq = scaffold_seq[start - 1..end].to_string();
-
-        if strand == "-" {
-            gene_seq = reverse_complement(&gene_seq);
+        if !valid_phase {
+            if filter_seqs {
+                continue;
+            }
+            anyhow::bail!("Inconsistent GFF CDS phase for {}", gene_id);
         }
 
         // Validate sequence
@@ -582,6 +661,23 @@ mod tests {
         for dna in ["ATGß", "ÄTGAAA", "ttgaaataa", "ctg", "GTGAAATAG"] {
             assert_eq!(translate(dna, 11), translate_str(dna, 11));
             assert_eq!(reverse_complement(dna), reverse_complement_chars(dna));
+        }
+    }
+
+    #[test]
+    fn multipart_cds_rejects_conflicting_rows() {
+        let row = "ctg\ttest\tCDS\t1\t36\t.\t+\t0\tID=x;Parent=a";
+        for other in [
+            row.to_owned(),
+            row.replace("ctg", "other"),
+            row.replace("1\t36", "50\t85")
+                .replace("Parent=a", "Parent=b"),
+        ] {
+            let gff = format!("{row}\n{other}\n");
+            let err = gff_cds(&gff, true)
+                .err()
+                .expect("expected duplicate ID error");
+            assert!(err.to_string().contains("Duplicate GFF annotation ID x"));
         }
     }
 

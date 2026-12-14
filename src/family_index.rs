@@ -10,12 +10,21 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 pub struct FamilyIndex {
     pub centroid_to_index: HashMap<String, usize>,
     pub close: Vec<HashSet<usize>>,
+}
+
+#[derive(Default)]
+pub(crate) struct ClusterScratch {
+    first: Vec<usize>,
+    touched: Vec<usize>,
+    parent: Vec<usize>,
+    sizes: Vec<usize>,
+    groups: Vec<usize>,
 }
 
 impl FamilyIndex {
@@ -47,11 +56,11 @@ impl FamilyIndex {
                     bail!("Empty centroid or sequence encountered in the pangenome graph");
                 }
                 if let Some(&index) = centroid_to_index.get(centroid) {
-                    sequences[index] = sequence.clone();
+                    sequences[index] = sequence.as_str();
                 } else {
                     centroid_to_index.insert(centroid.clone(), names.len());
-                    names.push(centroid.clone());
-                    sequences.push(sequence.clone());
+                    names.push(centroid.as_str());
+                    sequences.push(sequence.as_str());
                 }
             }
         }
@@ -77,8 +86,10 @@ impl FamilyIndex {
         };
         let mut clusters: Vec<Vec<usize>> = (0..names.len()).map(|index| vec![index]).collect();
         let mut current_input = input;
+        let mut external = Duration::ZERO;
         for (iteration, &identity) in thresholds.iter().enumerate() {
             let output = temp.path().join(format!("pass_{}.fasta", iteration));
+            let pass_started = Instant::now();
             run_cluster(
                 path_string(&current_input)?,
                 path_string(&output)?,
@@ -91,6 +102,7 @@ impl FamilyIndex {
                     quiet: true,
                 },
             )?;
+            external += pass_started.elapsed();
             let parsed = parse_cdhit_clusters(&format!("{}.clstr", path_string(&output)?))?;
             let mut representative_to_cluster = HashMap::new();
             for (cluster, members) in parsed {
@@ -102,8 +114,8 @@ impl FamilyIndex {
             for cluster in clusters {
                 let representative_cluster = cluster
                     .iter()
-                    .filter_map(|&index| representative_to_cluster.get(&names[index]))
-                    .last()
+                    .rev()
+                    .find_map(|&index| representative_to_cluster.get(names[index]))
                     .context("CD-HIT lost a cluster representative during global preclustering")?;
                 combined
                     .entry(representative_cluster.clone())
@@ -114,6 +126,7 @@ impl FamilyIndex {
             current_input = output;
         }
 
+        let pairs_started = Instant::now();
         for cluster in &mut clusters {
             cluster.sort_by_key(|&index| sequences[index].len());
         }
@@ -137,11 +150,11 @@ impl FamilyIndex {
                             if offset + 1 == cluster.len() {
                                 return edges;
                             }
-                            let query = PreparedQuery::new(&sequences[first], dna, &builder);
+                            let query = PreparedQuery::new(sequences[first], dna, &builder);
                             let limit = query.threshold_distance(threshold);
                             for &second in &cluster[offset + 1..] {
                                 if threshold == 0.0
-                                    || query.matches_with_limit(&sequences[second], limit)
+                                    || query.matches_with_limit(sequences[second], limit)
                                 {
                                     edges.push((first, second));
                                 }
@@ -167,6 +180,11 @@ impl FamilyIndex {
             if dna { "DNA" } else { "protein" }, names.len(), pair_count, accepted_count, threads,
             started.elapsed().as_secs_f64()
         );
+        log::info!(
+            "Index breakdown: external CD-HIT {:.3}s; pair checks and adjacency {:.3}s",
+            external.as_secs_f64(),
+            pairs_started.elapsed().as_secs_f64()
+        );
         Ok(Self {
             centroid_to_index,
             close,
@@ -178,44 +196,90 @@ impl FamilyIndex {
         graph: &Graph<GeneNode, GeneEdge>,
         nodes: &[NodeIndex],
     ) -> Result<Vec<Vec<NodeIndex>>> {
-        let mut centroid_nodes: HashMap<usize, Vec<usize>> = HashMap::new();
+        self.local_components(graph, nodes, true, &mut ClusterScratch::default())
+    }
+
+    pub(crate) fn mergeable_clusters(
+        &self,
+        graph: &Graph<GeneNode, GeneEdge>,
+        nodes: &[NodeIndex],
+        scratch: &mut ClusterScratch,
+    ) -> Result<Vec<Vec<NodeIndex>>> {
+        self.local_components(graph, nodes, false, scratch)
+    }
+
+    fn local_components(
+        &self,
+        graph: &Graph<GeneNode, GeneEdge>,
+        nodes: &[NodeIndex],
+        include_singletons: bool,
+        scratch: &mut ClusterScratch,
+    ) -> Result<Vec<Vec<NodeIndex>>> {
+        let ClusterScratch {
+            first,
+            touched,
+            parent,
+            sizes,
+            groups,
+        } = scratch;
+        for id in touched.drain(..) {
+            first[id] = usize::MAX;
+        }
+        first.resize(self.close.len(), usize::MAX);
+        parent.clear();
+        parent.extend(0..nodes.len());
         for (position, &node) in nodes.iter().enumerate() {
             for centroid in &graph[node].centroid {
                 let index = *self.centroid_to_index.get(centroid).with_context(|| {
                     format!("Missing centroid in family similarity index: {}", centroid)
                 })?;
-                centroid_nodes.entry(index).or_default().push(position);
+                if first[index] == usize::MAX {
+                    first[index] = position;
+                    touched.push(index);
+                } else {
+                    join(parent, first[index], position);
+                }
             }
         }
-        let mut parent: Vec<_> = (0..nodes.len()).collect();
-        for (&centroid, positions) in &centroid_nodes {
-            for &position in &positions[1..] {
-                join(&mut parent, positions[0], position);
-            }
-            if self.close[centroid].len() <= centroid_nodes.len() {
-                for neighbor in &self.close[centroid] {
-                    if let Some(other_positions) = centroid_nodes.get(neighbor) {
-                        join(&mut parent, positions[0], other_positions[0]);
+        // Union order can change the root, not the partition. Emit components
+        // and their members in input order below, never in root order.
+        for &centroid in touched.iter() {
+            if self.close[centroid].len() <= touched.len() {
+                for &neighbor in &self.close[centroid] {
+                    if let Some(&other) = first.get(neighbor) {
+                        if other != usize::MAX {
+                            join(parent, first[centroid], other);
+                        }
                     }
                 }
             } else {
-                for (neighbor, other_positions) in &centroid_nodes {
-                    if self.close[centroid].contains(neighbor) {
-                        join(&mut parent, positions[0], other_positions[0]);
+                for &neighbor in touched.iter() {
+                    if self.close[centroid].contains(&neighbor) {
+                        join(parent, first[centroid], first[neighbor]);
                     }
                 }
             }
         }
+        sizes.clear();
+        sizes.resize(nodes.len(), 0);
+        for position in 0..nodes.len() {
+            let r = root(parent, position);
+            parent[position] = r;
+            sizes[r] += 1;
+        }
         let mut result = Vec::<Vec<NodeIndex>>::new();
-        let mut root_cluster = HashMap::new();
+        groups.clear();
+        groups.resize(nodes.len(), usize::MAX);
         for (position, &node) in nodes.iter().enumerate() {
-            let root = root(&mut parent, position);
-            let next = result.len();
-            let cluster = *root_cluster.entry(root).or_insert_with(|| {
-                result.push(Vec::new());
-                next
-            });
-            result[cluster].push(node);
+            let r = parent[position];
+            if !include_singletons && sizes[r] == 1 {
+                continue;
+            }
+            if groups[r] == usize::MAX {
+                groups[r] = result.len();
+                result.push(Vec::with_capacity(sizes[r]));
+            }
+            result[groups[r]].push(node);
         }
         Ok(result)
     }
@@ -494,5 +558,16 @@ mod tests {
             index.clusters(&graph, &[c, a, b]).unwrap(),
             vec![vec![c], vec![a, b]]
         );
+        let mut scratch = ClusterScratch::default();
+        assert_eq!(
+            index
+                .mergeable_clusters(&graph, &[c, a, b], &mut scratch)
+                .unwrap(),
+            vec![vec![a, b]]
+        );
+        assert!(index
+            .mergeable_clusters(&graph, &[c, b], &mut scratch)
+            .unwrap()
+            .is_empty());
     }
 }

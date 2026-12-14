@@ -6,7 +6,19 @@ reference sequences, and can generate alignments.
 
 ## Build and run
 
-Install stable Rust and CD-HIT. Install MAFFT or PRANK if you want alignments.
+Run the [Rustaroo v1.1.9 release](https://github.com/TheoAspey/Rustaroo/releases/tag/v1.1.9)
+container (Linux/amd64) with CD-HIT and MAFFT included:
+
+```bash
+docker run --rm ghcr.io/theoaspey/rustaroo:1.1.9 --version
+```
+
+For a local build, install stable Rust and CD-HIT. Install MAFFT or PRANK if you want alignments.
+The Docker image builds CD-HIT 4.8.1 with portable `-O3` flags and applies
+the [word-index patch](docker/cdhit/) to both `cd-hit` and `cd-hit-est`.
+The build runs differential tests before installing the executables. The image
+includes the upstream source, modifications, tests and license in `/usr/src/cd-hit`.
+Standalone Cargo builds use the executables available on `PATH`.
 
 ```bash
 cargo build --release
@@ -22,6 +34,9 @@ cargo test --lib --test test_network --test test_cleaning_reference
 
 Cleaning modes are `strict`, `moderate`, and `sensitive`. Core alignments are
 enabled by default; use `--skip-core-aln` to omit them.
+
+For a linear multipart CDS in GFF3, Rustaroo joins the segments sharing its ID
+in translation order and uses the feature's full span as one missing-gene search anchor.
 
 ## Performance
 
@@ -54,6 +69,103 @@ same cohorts. A speedup is the baseline wall time divided by the new wall time.
 | *P. aeruginosa* | 1,015 | 3,057 | 3,057 | 0 |
 | *P. aeruginosa* | 3,000 | 9,012 | 9,012 | 0 |
 
+### 100 E. coli genomes, 14 threads
+
+Release runs on the same 100 RefSeq assemblies (489,364 genes, 78,024 initial
+nodes, 99,690 edges) used `--clean-mode strict --remove-invalid-genes --skip-core-aln`.
+Both runs of the v1.1.9 development build executed all 12 clustering passes without
+replay. They averaged **143.699 s**, 2.21× as fast as the original and 24.4%
+less time than the previous DNA-only build.
+
+| Run | Pipeline (s) | Peak sampled RSS (GiB) |
+| --- | ---: | ---: |
+| Original, before scaling changes | 317.988 | 2.181 |
+| Portable CD-HIT build, cache disabled | 270.819 | 1.723 |
+| Bounded refinding, cache disabled | 248.796 | 1.712 |
+| Indexed CD-HIT-EST only, cache disabled | 190.023 | 1.710 |
+| Indexed DNA and protein, cache disabled (Docker default) | 144.868 | 1.718 |
+| Same image, independent repeat | 142.530 | 1.756 |
+| Bounded refinding, all 12 archived clustering decisions replayed | 51.897 | 1.696 |
+
+RSS is the largest simultaneous sum for Rustaroo and CD-HIT sampled every
+100 ms. The original RSS came from a rerun of the original image. The current
+peaks were 19.5–21.3% below the original but 0.4–2.7% above the DNA-only build.
+The replay harness verified inputs before copying archived results; its time
+is not a fresh clustering benchmark. These runs do not predict performance at
+20,000 genomes.
+
+| Stage (seconds) | Original | DNA-only build | Current | Repeat |
+| --- | ---: | ---: | ---: | ---: |
+| Initial clustering and input combination | 33.783 | 32.664 | 23.838 | 23.928 |
+| Paralog context collapse | 15.934 | 1.547 | 1.605 | 1.497 |
+| DNA similarity index | 120.908 | 55.879 | 46.988 | 46.803 |
+| DNA family collapse | 1.572 | 0.948 | 0.922 | 0.622 |
+| Protein similarity index | 55.125 | 54.617 | 32.205 | 32.089 |
+| Protein family collapse | 7.513 | 3.936 | 4.110 | 4.016 |
+| Missing-gene refinding | 70.297 | 31.819 | 25.195 | 24.785 |
+| Post-refinding family collapse | 7.084 | 2.878 | 3.947 | 2.790 |
+
+**Output comparison.** Both current runs matched **all 313 original result
+files (2,626,930,313 bytes)** by path, size and SHA-256, including the initial
+clustering memberships. Both refound 8,302 genes. External logs and temporary
+family-index files are not part of the result directory.
+
+CD-HIT can end a table early depending on worker timing. The two current runs
+had identical representative FASTAs, but 20 temporary DNA assignments and
+five protein assignments differed across six `.clstr` files. In a separate
+untimed check, the patched executables recomputed assignments using only the
+batch boundaries recorded from unpatched CD-HIT. All 11 representative FASTAs
+and 11 membership files matched the unpatched run byte for byte. This does
+not guarantee identical assignments across independent runs or other inputs.
+
+### What changed
+
+* **Protein clustering:** clear only populated word-table rows, radix-sort
+  longer lists of five-residue words and skip representatives outside the
+  existing length bound. A perfect global best hit needs no further scoring.
+* **DNA clustering:** a rolling histogram orders seven-base words. The search
+  probes infrequent words first and rejects only when even matching every
+  remaining occurrence cannot reach the required count. During first-match
+  insertion, the screen skips postings already ruled out in parallel. If a
+  match is still possible, CD-HIT counts candidates in its original order.
+* **Both indexes:** active tables store representative positions for DNA and
+  the two- and three-residue protein passes. Scoring still visits every
+  matching position pair. Long sequences use the original scorer. Neither
+  the identity thresholds nor the order of passes changed.
+* **Graph cleaning:** paralog searches reuse traversal storage and skip
+  unreachable targets while retaining the ordered context fallback. Family
+  cleaning processes new merges in creation order, ignoring recycled graph
+  slots. Merges remain serial.
+* **Refinding:** unambiguous windows use identity and coverage bounds that
+  account for terminal insertions and padding. A high-identity screen checks
+  disjoint target tiles before alignment. Ambiguous windows retain the full
+  search. The in-memory cache verifies exact windows and gives reused entries
+  a second chance before eviction.
+
+### Optional CD-HIT replay for repeated analyses
+
+Set `RUSTAROO_CDHIT_CACHE` to a private, persistent directory **outside the
+output directory** on both the first and subsequent runs. For example:
+
+```bash
+export RUSTAROO_CDHIT_CACHE="$HOME/.cache/rustaroo/cdhit"
+```
+
+The first run executes missing passes and stores the representative FASTA
+and `.clstr` memberships together. Subsequent runs check SHA-256 digests of
+the ordered input and executable, command options (including threads), and
+OpenMP environment settings. Both stored files are verified before replay;
+a corrupt entry is an error. Per-pass logs distinguish execution from replay.
+Entries contain sequence data and are not automatically evicted. Use a
+trusted directory, and change directories when changing runtime libraries.
+Unset the variable to run every pass independently.
+
+In the fresh bounded run, all representative FASTAs matched the archived
+ladder, but two temporary DNA and four temporary protein `.clstr` files
+differed. These are not part of the 313 result files. Even an unchanged
+14-thread CD-HIT-EST repeat previously differed in three of four DNA passes.
+Replay reuses recorded decisions; it is not an independent replicate.
+
 ## Results
 
 The output directory includes presence/absence tables, family references,
@@ -74,5 +186,6 @@ through `RUSTAROO_REFERENCE_FIXTURE` or `RUSTAROO_REFERENCE_INPUT` and
 Tonkin-Hill et al. *Genome Biology* 21, 180 (2020).
 <https://doi.org/10.1186/s13059-020-02090-4>
 
-MIT License; see [LICENSE](LICENSE). Reference-selection code includes its own
-license notice.
+Rustaroo is MIT licensed; see [LICENSE](LICENSE). Reference-selection code includes
+its own license notice. The bundled CD-HIT executables and [their modifications](docker/cdhit/)
+are distributed separately under GPL-2.0-or-later.

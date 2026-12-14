@@ -300,6 +300,19 @@ fn fragment_models_use_one_existing_family_locus_on_either_strand() -> Result<()
 }
 
 #[test]
+fn multipart_cds_reference_uses_the_full_span() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("split.gff");
+    std::fs::write(&path, "ctg\ttest\tCDS\t8\t12\t.\t+\t2\tID=x\nctg\ttest\tCDS\t1\t4\t.\t+\t0\tID=x\n##FASTA\n>ctg\nAAAACCCAAAAA\n")?;
+    let mut needed = NeededAnnotations::default();
+    needed.entry("ctg").or_default().insert("x");
+    let sample = read_locations(path.to_str().unwrap(), &needed)?;
+    let loc = sample.annotations["ctg"]["x"];
+    assert_eq!((loc.start, loc.end, loc.strand), (1, 12, 1));
+    Ok(())
+}
+
+#[test]
 fn refound_half_open_coordinates_and_missing_evidence_are_explicit() -> Result<()> {
     for separator in [":", "-"] {
         let location =

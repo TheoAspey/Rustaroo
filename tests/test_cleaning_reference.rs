@@ -105,6 +105,46 @@ fn high_degree_nonmerging_cleaning_terminates_and_preserves_graph() -> Result<()
 }
 
 #[test]
+fn recycled_slots_do_not_move_new_family_centers_ahead_of_earlier_merges() -> Result<()> {
+    let mut graph = Graph::default();
+    let mut mapping = HashMap::new();
+    let mut index = FamilyIndex {
+        centroid_to_index: HashMap::new(),
+        close: vec![HashSet::new(); 5],
+    };
+    for i in 0..9 {
+        let family = (i + 1) / 2;
+        let centroid = format!("family_{family}");
+        let id = format!("{i}_0_0");
+        mapping.insert(id.clone(), centroid.clone());
+        index.centroid_to_index.insert(centroid.clone(), family);
+        graph.add_node(GeneNode {
+            creation_order: i,
+            centroid: vec![centroid],
+            dna: vec!["ATG".into()],
+            protein: vec!["M".into()],
+            members: BTreeSet::from([i]),
+            seq_ids: HashSet::from([id]),
+            size: 1,
+            ..Default::default()
+        });
+    }
+    // The hub merges (1,2) then (3,4). The second center reuses a slot
+    // from the first pair, but must not process its leaves (7,8) first.
+    for i in 1..=4 {
+        let child = NodeIndex::new(i);
+        graph.add_edge(NodeIndex::new(0), child, GeneEdge::default());
+        graph.add_edge(child, NodeIndex::new(i + 4), GeneEdge::default());
+    }
+    collapse_families_indexed(&mut graph, &mapping, &index, &[1], true, false, 0.1)?;
+    let mut merged: Vec<_> = graph.node_weights().filter(|node| node.size == 2).collect();
+    merged.sort_by_key(|node| node.creation_order);
+    let pairs: Vec<_> = merged.iter().map(|node| node.members.clone()).collect();
+    assert_eq!(pairs, [[1, 2], [3, 4], [5, 6], [7, 8]].map(BTreeSet::from));
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires RUSTAROO_REFERENCE_INPUT and RUSTAROO_REFERENCE_OUTPUT fixture paths"]
 fn benchmark_reference_graph() -> Result<()> {
     let fixture: Fixture = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(

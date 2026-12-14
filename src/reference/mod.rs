@@ -21,6 +21,7 @@ use self::model::{Call, Pools};
 use self::reference::{choose_reference, Allele, Choice, OtherGenes};
 use crate::line_reader::LineReader;
 use crate::network::{GeneEdge, GeneNode, Graph};
+use crate::prokka::gff_cds;
 use anyhow::{bail, Context, Result};
 use petgraph::graph::NodeIndex;
 use rayon::prelude::*;
@@ -885,14 +886,12 @@ fn read_locations(path: &str, needed: &NeededAnnotations<'_>) -> Result<SampleLo
     let mut contigs = FxMap::default();
     let mut lengths = Vec::<usize>::new();
     let mut annotations: FxMap<String, FxMap<String, Location>> = FxMap::default();
+    let mut needed_rows = String::new();
     let mut fasta = false;
     let mut current = None;
     let mut lines = LineReader::open(path)?;
-    let mut number = 0usize;
     while let Some(line) = lines.next_line() {
         let line = line?.trim();
-        let current_number = number;
-        number += 1;
         if line == "##FASTA" {
             if fasta {
                 bail!("Multiple FASTA sections in reference input {path}");
@@ -933,23 +932,8 @@ fn read_locations(path: &str, needed: &NeededAnnotations<'_>) -> Result<SampleLo
             {
                 continue;
             }
-            let number = current_number;
-            let location = Location {
-                start: fields[3]
-                    .parse()
-                    .with_context(|| format!("Invalid GFF start in {path}:{}", number + 1))?,
-                end: fields[4]
-                    .parse()
-                    .with_context(|| format!("Invalid GFF end in {path}:{}", number + 1))?,
-                strand: if fields[6] == "-" { -1 } else { 1 },
-            };
-            let by_id = match annotations.get_mut(fields[0]) {
-                Some(by_id) => by_id,
-                None => annotations.entry(fields[0].to_string()).or_default(),
-            };
-            if by_id.insert(id.to_string(), location).is_some() {
-                bail!("Duplicate reference annotation {id} in {path}");
-            }
+            needed_rows.push_str(&line);
+            needed_rows.push('\n');
         } else if let Some(header) = line.strip_prefix('>') {
             let id = header
                 .split_whitespace()
@@ -972,6 +956,23 @@ fn read_locations(path: &str, needed: &NeededAnnotations<'_>) -> Result<SampleLo
     }
     if !fasta {
         bail!("Missing FASTA section in reference input {path}");
+    }
+    for cds in gff_cds(&needed_rows, false)
+        .with_context(|| format!("Reading reference annotations in {path}"))?
+    {
+        let id = cds.id.context("Missing reference annotation ID")?;
+        let by_id = match annotations.get_mut(cds.seqid) {
+            Some(by_id) => by_id,
+            None => annotations.entry(cds.seqid.to_string()).or_default(),
+        };
+        by_id.insert(
+            id.to_string(),
+            Location {
+                start: u32::try_from(cds.start)?,
+                end: u32::try_from(cds.end)?,
+                strand: if cds.strand == "-" { -1 } else { 1 },
+            },
+        );
     }
     Ok(SampleLocations {
         contigs,

@@ -66,7 +66,7 @@ pub fn merge_node_cluster(
                 .protein
                 .get(index)
                 .with_context(|| format!("Missing protein sequence for centroid {}", centroid))?;
-            if centroids.insert(centroid.clone()) {
+            if centroids.insert(centroid.as_str()) {
                 merged.centroid.push(centroid.clone());
                 merged.dna.push(dna.clone());
                 merged.protein.push(protein.clone());
@@ -82,11 +82,13 @@ pub fn merge_node_cluster(
             merged.paralog = true;
         }
 
-        merged.annotation.push_str(&format!(";{}", node.annotation));
-        merged
-            .description
-            .push_str(&format!(";{}", node.description));
-        merged.long_centroid_id = merged.long_centroid_id.max(node.long_centroid_id.clone());
+        merged.annotation.push(';');
+        merged.annotation.push_str(&node.annotation);
+        merged.description.push(';');
+        merged.description.push_str(&node.description);
+        if node.long_centroid_id > merged.long_centroid_id {
+            merged.long_centroid_id.clone_from(&node.long_centroid_id);
+        }
         merged.merged_dna |= node.merged_dna || !multi_centroid;
     }
 
@@ -143,8 +145,16 @@ pub fn merge_node_cluster(
     }
 
     fn append_unique(values: &mut Vec<String>, extra: Vec<String>) {
-        let mut seen: HashSet<_> = values.iter().cloned().collect();
-        values.extend(extra.into_iter().filter(|value| seen.insert(value.clone())));
+        if !extra.is_empty() {
+            let mut seen: HashSet<_> = values.iter().collect();
+            let keep: Vec<_> = extra.iter().map(|value| seen.insert(value)).collect();
+            values.extend(
+                extra
+                    .into_iter()
+                    .zip(keep)
+                    .filter_map(|(value, unique)| unique.then_some(value)),
+            );
+        }
     }
 
     fn join_annotations(value: &str) -> String {

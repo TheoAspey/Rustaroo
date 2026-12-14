@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include <algorithm>
+#include <cassert>
+#include <random>
+#include "cdhit-common.h"
+#include "word_index.h"
+
+Options options;
+
+int main()
+{
+    InitNAA(4);
+    options.isEST = true;
+    options.NAA = 7;
+    WorkingBuffer buf(64, 65536, options);
+    WordTable table(7, NAA7);
+    std::mt19937 rng(1729);
+    Sequence query, rep;
+    for (int trial = 0; trial < 64; ++trial) {
+        query.Resize(trial == 62 ? 16383 : 32 + rng() % 512);
+        rep.Resize(trial >= 62 ? 65535 : 512 + rng() % 512);
+        for (int i = 0; i < query.size; ++i)
+            query.data[i] = trial == 0 ? 5 : trial == 1 ? 0 : rng() % 4;
+        for (int i = 0; i < rep.size; ++i)
+            rep.data[i] = trial == 1 ? 0 : rng() % 4;
+        if (trial % 3 == 0) query.data[7] = rep.data[12] = 4;
+        if (trial % 4 == 0) query.data[query.size - 1] = rep.data[0] = 5;
+
+        const int n = query.size - 6;
+        Vector<int> words(n);
+        Vector<INTs> copies(n);
+        int skipped = encode_seven(query.data, query.size, words.data(), copies.data());
+        assert(skipped == buf.EncodeWords(&query, 7, true));
+        assert(std::equal(words.begin(), words.end(), buf.word_encodes.begin()));
+        assert(std::equal(copies.begin(), copies.end(), buf.word_encodes_no.begin()));
+
+        // Compare the rejection bound with exhaustive multiset intersection.
+        vector<int> totals(trial);
+        for (int i = skipped; i < n; i += copies[i]) {
+            const auto &row = table.indexCounts[words[i]];
+            for (int j = 0; j < row.size; ++j)
+                totals[row.items[j].index] += min(int(copies[i]), row.items[j].count);
+        }
+        int peak = trial ? *std::max_element(totals.begin(), totals.end()) : 0;
+        for (int required : {1, max(1, peak), peak + 1, n / 2, n}) {
+            bool rejected = no_candidate(table, n, words.data(), copies.data(),
+                                         required, buf.indexMapping.items, buf.lookCounts.items);
+            assert(!rejected || peak < required);
+            for (int i = 0; i < trial; ++i) assert(buf.indexMapping[i] == 0);
+        }
+        table.AddWordCounts(n, words, copies, trial, true);
+        table.sequences.push_back(nullptr);
+
+        buf.ComputeAAP2(query.data, query.size);
+        int sum, left, center, right;
+        diag_test_aapn_est(4, rep.data, query.size, rep.size, buf, sum,
+                           20, left, center, right, query.size / 2);
+        const int size = query.size + rep.size - 1;
+        vector<int> counts(buf.diag_score.begin(), buf.diag_score.begin() + size);
+        vector<int> weights(buf.diag_score2.begin(), buf.diag_score2.begin() + size);
+        auto positions = index_positions<true>(rep.data, rep.size);
+        score_diagonals<true>(positions, buf, query.size, size);
+        assert(std::equal(counts.begin(), counts.end(), buf.diag_score.begin()));
+        assert(std::equal(weights.begin(), weights.end(), buf.diag_score2.begin()));
+    }
+    rep.Resize(65536);
+    assert(index_positions<true>(rep.data, rep.size).rows.empty());
+    table.Clear();
+    for (const auto &row : table.indexCounts) assert(row.size == 0);
+
+    // Serial insertion can ignore a rejected prefix, but a newly appended
+    // representative must be counted even when it shares a prefix row.
+    table.sequences.resize(64);
+    Vector<int> repeated(3, 7);
+    Vector<INTs> freq(3, 0);
+    freq[0] = 3;
+    table.AddWordCounts(3, repeated, freq, 0, true);
+    table.checked.resize(NAA7);
+    table.checked[7] = 1;
+    auto rejected = [&] {
+        return no_candidate(table, 3, repeated.data(), freq.data(), 3,
+                            buf.indexMapping.items, buf.lookCounts.items);
+    };
+    assert(rejected());
+    table.AddWordCounts(3, repeated, freq, 63, true);
+    assert(!rejected() && buf.indexMapping[63] == 0);
+
+    InitNAA(MAX_UAA);
+    options.isEST = false;
+    options.NAA = 2;
+    WordTable protein(2, NAA2);
+    for (int trial = 0; trial < 40; ++trial) {
+        vector<int> original(128 + rng() % 2000);
+        for (int &key : original) key = rng() % NAA5;
+        original[0] = original[1] = NAA5 - 1;
+        vector<int> sorted(original.size()), backup = original;
+        sort_five(sorted.data(), backup.data(), original.size());
+        std::sort(original.begin(), original.end());
+        assert(sorted == original);
+
+        query.Resize(trial == 39 ? 16383 : 21 + rng() % 500);
+        rep.Resize(trial == 39 ? 65535 : 512 + rng() % 512);
+        for (int i = 0; i < query.size; ++i) query.data[i] = rng() % MAX_UAA;
+        for (int i = 0; i < rep.size; ++i) rep.data[i] = rng() % MAX_UAA;
+        buf.ComputeAAP(query.data, query.size);
+        int sum, left, center, right;
+        diag_test_aapn(MAX_UAA, rep.data, query.size, rep.size, buf, sum,
+                       20, left, center, right, query.size / 2);
+        const int size = query.size + rep.size - 1;
+        vector<int> counts(buf.diag_score.begin(), buf.diag_score.begin() + size);
+        vector<int> weights(buf.diag_score2.begin(), buf.diag_score2.begin() + size);
+        auto positions = index_positions<false>(rep.data, rep.size);
+        score_diagonals<false>(positions, buf, query.size, size);
+        assert(std::equal(counts.begin(), counts.end(), buf.diag_score.begin()));
+        assert(std::equal(weights.begin(), weights.end(), buf.diag_score2.begin()));
+    }
+
+    // The first eligible length is inclusive; retain first-encounter order.
+    Sequence longer, equal, shorter;
+    longer.Resize(307);
+    equal.Resize(306);
+    shorter.Resize(300);
+    protein.sequences.assign({&longer, &equal, &shorter});
+    Vector<int> words(2);
+    words[0] = 1;
+    words[1] = 2;
+    Vector<INTs> copies(2, 1);
+    protein.AddWordCounts(2, words, copies, 0);
+    copies[0] = 0;
+    protein.AddWordCounts(2, words, copies, 1);
+    copies[0] = 1;
+    protein.AddWordCounts(2, words, copies, 2);
+    protein.CountWords(2, words, copies, buf.lookCounts, buf.indexMapping,
+                       false, 1, first_eligible(protein, 306));
+    assert(buf.lookCounts.size == 2 && buf.lookCounts[0].index == 2 &&
+           buf.lookCounts[0].count == 2 && buf.lookCounts[1].index == 1);
+    protein.Clear();
+    assert(!protein.indexCounts[1].size && !protein.indexCounts[2].size);
+}

@@ -1,0 +1,154 @@
+--- a/cdhit-common.h
++++ b/cdhit-common.h
+@@ -224,0 +225,6 @@
++// Rustaroo: active-table indexes for CD-HIT 4.8.1, 2026-12-14.
++struct WordPositions {
++	uint64_t present[(MAX_UAA * MAX_UAA + 63) / 64] = {};
++	vector<uint16_t> rows;
++};
++
+@@ -228,0 +235,2 @@
++		vector<WordPositions> positions;
++		vector<int> populated, checked;
+@@ -251 +259 @@
+-				bool est=false, int min=0);
++				bool est=false, int min=0, int first=0);
+@@ -469,0 +478 @@
++	uint64_t present[(MAX_UAA * MAX_UAA + 63) / 64];
+@@ -614 +623,2 @@
+-		int band_width, int &band_left, int &band_center, int &band_right, int required_aa1);
++		int band_width, int &band_left, int &band_center, int &band_right, int required_aa1,
++		const WordPositions *positions = nullptr);
+@@ -617 +627,2 @@
+-		int band_width, int &band_left, int &band_center, int &band_right, int required_aa1);
++		int band_width, int &band_left, int &band_center, int &band_right, int required_aa1,
++		const WordPositions *positions = nullptr);
+--- a/cdhit-common.c++
++++ b/cdhit-common.c++
+@@ -516,0 +517,2 @@
++// Rustaroo: exact word indexing and diagonal scoring, 2026-12-14.
++#include "word_index.h"
+@@ -518 +520,2 @@
+-		int &best_sum, int band_width, int &band_left, int &band_center, int &band_right, int required_aa1)
++		int &best_sum, int band_width, int &band_left, int &band_center, int &band_right, int required_aa1,
++		const WordPositions *positions)
+@@ -529,0 +533,3 @@
++	if (positions && len1 <= 16383 && !positions->rows.empty()) {
++		score_diagonals<false>(*positions, buffer, len1, nall);
++	} else {
+@@ -547,0 +554 @@
++	}
+@@ -615 +622,2 @@
+-        int &best_sum, int band_width, int &band_left, int &band_center, int &band_right, int required_aa1)
++        int &best_sum, int band_width, int &band_left, int &band_center, int &band_right, int required_aa1,
++        const WordPositions *positions)
+@@ -628,0 +637,3 @@
++	if (positions && len1 <= 16383 && !positions->rows.empty()) {
++		score_diagonals<true>(*positions, buffer, len1, nall);
++	} else {
+@@ -652,0 +664 @@
++	}
+@@ -1296 +1308,3 @@
+-	for (i=0; i<NAAN; i++) indexCounts[i].size = 0;//Clear();
++	positions.clear();
++	for (int key : populated) indexCounts[key].size = 0;
++	populated.clear();
+@@ -1308,0 +1323 @@
++			if (!row.size) populated.push_back(j);
+@@ -1329,0 +1345 @@
++			if (!row.size) populated.push_back(j);
+@@ -1364,0 +1381 @@
++				if (!row.size) populated.push_back(j);
+@@ -1433 +1450 @@
+-	bool est, int min)
++	bool est, int min, int first)
+@@ -1444 +1461,7 @@
+-	int *we = & word_encodes[0];
++	int *we = word_encodes.data();
++	if (first == S || (est && NAA == 7 && !frag_count && min > 0 &&
++	    no_candidate(*this, aan_no, we, word_encodes_no.data(), min,
++	                 indexMapping.items, lookCounts.items))) {
++		lookCounts[0].count = 0;
++		return OK_FUNC;
++	}
+@@ -1456,0 +1480,6 @@
++		if (first && k1 && ic[0].index < first) {
++			if (ic[k1 - 1].index < first) continue;
++			auto end = ic + k1;
++			ic = std::lower_bound(ic, end, first, [](const IndexCount &hit, int id) { return hit.index < id; });
++			k1 = end - ic;
++		}
+@@ -2863 +2892,4 @@
+-	std::sort( word_encodes.begin(), word_encodes.begin() + aan_no );
++	if (!est && NAA == 5 && NAA1 == MAX_UAA && !options.frag_size && aan_no >= 128)
++		sort_five(word_encodes.data(), word_encodes_backup.data(), aan_no);
++	else
++		std::sort(word_encodes.begin(), word_encodes.begin() + aan_no);
+@@ -2878,0 +2911 @@
++	memset(present, 0, sizeof(present));
+@@ -2880,0 +2914 @@
++		present[c22 >> 6] |= uint64_t(1) << (c22 & 63);
+@@ -2895,0 +2930 @@
++	memset(present, 0, sizeof(present));
+@@ -2898,0 +2934 @@
++		present[c22 >> 6] |= uint64_t(1) << (c22 & 63);
+@@ -2939,0 +2976,4 @@
++				if (!options.max_memory && options.isEST && NAA == 7)
++					table.positions.push_back(index_positions<true>(seq->data, len));
++				if (!options.max_memory && !options.isEST && NAA <= 3)
++					table.positions.push_back(index_positions<false>(seq->data, len));
+@@ -3110,0 +3151,9 @@
++			// Sorted inputs: the last table's shortest rep cannot match
++			// anything beyond this prefix. Keep insertion in the serial pass.
++			int eligible = N;
++			if (!options.isEST && !frag_size && options.diff_cutoff > 0) {
++				const int shortest = last_table.sequences.back()->size;
++				eligible = std::partition_point(sequences.begin() + i, sequences.end(),
++					[&](const Sequence *s) { return upper_bound_length_rep(s->size, options) >= shortest; }) - sequences.begin();
++			}
++			const int check_end = min(m, eligible);
+@@ -3112 +3161 @@
+-			for(int j=i; j<m; j++){
++			for(int j=i; j<check_end; j++){
+@@ -3122 +3171,2 @@
+-			int may_stop = 0;
++			const int tail_end = eligible <= m ? m : N;
++			int may_stop = eligible <= m;
+@@ -3128,2 +3178,2 @@
+-			#pragma omp parallel for schedule( dynamic, 1 )
+-			for(int j=m-1; j<N; j++){
++			#pragma omp parallel for schedule( dynamic, 1 ) if(tail_end > m)
++			for(int j=m-1; j<tail_end; j++){
+@@ -3193,0 +3244,5 @@
++				if (options.isEST && NAA == 7 && !frag_size && !options.cluster_best &&
++				    !options.long_coverage && word_table.size) {
++					word_table.checked.resize(NAAN);
++					for (int w = 0; w < NAAN; ++w) word_table.checked[w] = word_table.indexCounts[w].size;
++				}
+@@ -3205,0 +3261 @@
++				word_table.checked.clear();
+@@ -3216,0 +3273,2 @@
++		last_table.positions.swap(word_table.positions);
++		last_table.populated.swap(word_table.populated);
+@@ -3236,0 +3295,3 @@
++	// Protein best-hit mode only accepts strictly higher global identity.
++	if (options.cluster_best && options.global_identity && !options.useDistance &&
++	    !options.has2D && seq->identity == 1.0f) return 0;
+@@ -3292 +3353,3 @@
+-	table.CountWords(aan_no, word_encodes, word_encodes_no, lookCounts, indexMapping, false, required_aan);
++	const int first = frag_size || options.has2D ? 0 : first_eligible(table, param.len_upper_bound);
++	table.CountWords(aan_no, word_encodes, word_encodes_no, lookCounts, indexMapping,
++	                 false, required_aan, first);
+@@ -3350 +3413,2 @@
+-				band_width1, band_left, band_center, band_right, required_aa1);
++				band_width1, band_left, band_center, band_right, required_aa1,
++				table.positions.empty() ? nullptr : &table.positions[ic->index]);
+@@ -3451 +3515,3 @@
+-	int skip = buf.EncodeWords( seq, options.NAA, true );
++	int skip = options.NAA == 7 && !options.frag_size
++	    ? encode_seven(seqi, len, word_encodes.data(), word_encodes_no.data())
++	    : buf.EncodeWords(seq, options.NAA, true);
+@@ -3515 +3581,2 @@
+-					band_width1, band_left, band_center, band_right, required_aa1);
++					band_width1, band_left, band_center, band_right, required_aa1,
++					table.positions.empty() ? nullptr : &table.positions[ic->index]);
