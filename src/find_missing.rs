@@ -1121,29 +1121,55 @@ fn search_prepared(
         &contig[offset..window_end],
         &reverse[contig.len() - window_end..contig.len() - offset],
     ];
+    let filter = matcher.matcher.window_filter(threshold, prop_match);
+    let filter = if filter != WindowFilter::Full
+        && targets[0].bytes().any(|b| BASE_CODES[usize::from(b)] >= 4)
+    {
+        WindowFilter::Full
+    } else {
+        filter
+    };
+    // Keep cheap rejections and proven exact winners out of the window cache.
+    // The latter depend on the exact cutoffs, not just their filter class.
+    let possible = targets.map(|target| {
+        filter != WindowFilter::HighIdentity
+            || matcher.matcher.possible_high_identity(target.as_bytes())
+    });
+    if !possible[0] && !possible[1] {
+        return None;
+    }
     // Either strand determines its reverse complement exactly. Cache both
     // alignments against one verified window, even if it recurs in reverse.
     let canonical = usize::from(targets[1] < targets[0]);
-    let filter = matcher.matcher.window_filter(threshold, prop_match);
-    let alignments = cache.get_or_align((matcher.id, filter), targets[canonical], || {
-        let filter = if targets[0].bytes().any(|b| BASE_CODES[usize::from(b)] >= 4) {
-            WindowFilter::Full
-        } else {
-            filter
-        };
-        let mut align = |target: &str| {
-            pad_target(&mut scratch.padded, target, padding);
-            matcher
-                .matcher
-                .align_window(scratch.padded.as_bytes(), &mut scratch.alignment, filter)
-        };
-        let first = align(targets[canonical]);
-        let second = if targets[0] == targets[1] {
-            first
-        } else {
-            align(targets[canonical ^ 1])
-        };
-        [first, second]
+    let exact = if filter == WindowFilter::HighCoverage && threshold < 1.0 && prop_match < 1.0 {
+        matcher.matcher.dominant_exact([
+            targets[canonical].as_bytes(),
+            targets[canonical ^ 1].as_bytes(),
+        ])
+    } else {
+        None
+    };
+    let alignments = exact.unwrap_or_else(|| {
+        cache.get_or_align((matcher.id, filter), targets[canonical], || {
+            let mut align = |strand: usize| {
+                if !possible[strand] {
+                    return None;
+                }
+                pad_target(&mut scratch.padded, targets[strand], padding);
+                matcher.matcher.align_window(
+                    scratch.padded.as_bytes(),
+                    &mut scratch.alignment,
+                    filter,
+                )
+            };
+            let first = align(canonical);
+            let second = if targets[0] == targets[1] {
+                first
+            } else {
+                align(canonical ^ 1)
+            };
+            [first, second]
+        })
     });
     let mut best = None;
     let mut best_score = 0.0;
@@ -1264,6 +1290,21 @@ impl AnnotationIds {
         }
     }
 
+    /// Index a data row using the same one-based line numbers as a full load.
+    pub fn insert_csv_line(&mut self, file: &str, line_number: usize, line: &str) -> Result<()> {
+        let mut fields = line.split(',');
+        let id = fields
+            .nth(2)
+            .filter(|id| !id.is_empty())
+            .with_context(|| format!("Missing clustering ID in {file} at line {line_number}"))?;
+        let annotation = fields
+            .next()
+            .filter(|id| !id.is_empty())
+            .with_context(|| format!("Missing annotation ID in {file} at line {line_number}"))?;
+        self.insert(id, annotation);
+        Ok(())
+    }
+
     #[inline]
     fn decode(&self, span: u64) -> &str {
         let offset = (span >> 16) as usize;
@@ -1355,25 +1396,7 @@ pub fn load_annotation_ids_from(
             i += 1;
             continue;
         }
-        let line = line?;
-        // Fields 2 and 3 of `splitn(5, ',')` are exactly the third and fourth
-        // pieces of a plain split.
-        let mut fields = line.split(',');
-        let id = fields.nth(2).filter(|id| !id.is_empty()).with_context(|| {
-            format!(
-                "Missing clustering ID in {} at line {}",
-                gene_data_file,
-                i + 1
-            )
-        })?;
-        let annotation = fields.next().filter(|id| !id.is_empty()).with_context(|| {
-            format!(
-                "Missing annotation ID in {} at line {}",
-                gene_data_file,
-                i + 1
-            )
-        })?;
-        id_to_gff.insert(id, annotation);
+        id_to_gff.insert_csv_line(gene_data_file, i + 1, line?)?;
         i += 1;
     }
 
@@ -2367,6 +2390,39 @@ mod tests {
             (hit.sequence.as_str(), hit.start, hit.end, hit.strand),
             ("CNTCCG", 12, 18, false)
         );
+    }
+
+    #[test]
+    fn high_coverage_exact_hits_preserve_strand_ties_and_relative_coordinates() {
+        let query = format!("TTTGGG{}", "AACGATCGCTTGACGT".repeat(17));
+        let rc = reverse_complement(&query);
+        for (window, strand, start) in [
+            (format!("GG{query}TT{query}AA"), true, 4 + query.len()),
+            (format!("GG{rc}TT{rc}AA"), false, 2),
+            (format!("GG{rc}TT{query}AA"), true, 4 + query.len()),
+        ] {
+            let contig = format!("TTTT{window}AAA");
+            let reverse = reverse_complement(&contig);
+            let search = |prop| {
+                search_both_strands(
+                    &query,
+                    &contig,
+                    &reverse,
+                    4,
+                    4 + window.len(),
+                    prop,
+                    0.8,
+                    "test",
+                )
+            };
+            let hit = search(0.99).unwrap();
+            assert_eq!(hit.sequence, query);
+            assert_eq!(
+                (hit.start, hit.end, hit.strand),
+                (4 + start, 4 + start + query.len(), strand)
+            );
+            assert!(search(1.0).is_none());
+        }
     }
 
     #[test]

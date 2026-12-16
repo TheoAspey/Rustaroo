@@ -1019,7 +1019,7 @@ pub(crate) fn collapse_paralogs_with(
         if graph.node_bound() > targets.len() {
             targets.resize(graph.node_bound(), usize::MAX);
         }
-        let mut per_component = fxhash::HashMap::<u32, usize>::default();
+        let mut per_component = fxhash::HashMap::<u32, Vec<NodeIndex>>::default();
         let mut limits = Vec::new();
         let mut seen = fxhash::HashMap::<usize, usize>::default();
         for &(node, member) in &contexts {
@@ -1029,7 +1029,7 @@ pub(crate) fn collapse_paralogs_with(
                 let slot = &mut targets[node.index()];
                 if *slot == usize::MAX {
                     let root = components.find_mut(node.index() as u32);
-                    *per_component.entry(root).or_default() += 1;
+                    per_component.entry(root).or_default().push(node);
                     *slot = limits.len();
                     limits.push(*rank);
                 } else {
@@ -1052,6 +1052,7 @@ pub(crate) fn collapse_paralogs_with(
             let reachable: usize = references
                 .iter()
                 .filter_map(|node| per_component.remove(&components.find_mut(node.index() as u32)))
+                .map(|nodes| nodes.len())
                 .sum();
             unreachable += limits.len() - reachable;
             walks += usize::from(reachable != 0);
@@ -1073,9 +1074,9 @@ pub(crate) fn collapse_paralogs_with(
                 .enumerate()
                 .filter_map(|(cluster, node)| {
                     let root = components.find_mut(node.index() as u32);
-                    let reachable = per_component.get(&root).copied().unwrap_or(0);
-                    unreachable += limits.len() - reachable;
-                    (reachable != 0).then_some((cluster, node, reachable))
+                    let reachable = per_component.get(&root);
+                    unreachable += limits.len() - reachable.map_or(0, Vec::len);
+                    reachable.map(|nodes| (cluster, node, nodes.as_slice()))
                 })
                 .collect();
             walks += jobs.len();
@@ -1086,17 +1087,8 @@ pub(crate) fn collapse_paralogs_with(
             for batch in jobs.chunks(width) {
                 let run =
                     |worker: &mut DistanceWorker,
-                     &(_, node, reachable): &(usize, NodeIndex, usize)| {
-                        worker.hits.clear();
-                        walk_targets(
-                            graph,
-                            &[node],
-                            &targets,
-                            reachable,
-                            adjacency,
-                            &mut worker.scratch,
-                            |slot, _, distance| worker.hits.push((slot, distance)),
-                        );
+                     &(_, node, reachable): &(usize, NodeIndex, &[NodeIndex])| {
+                        worker.walk(graph, node, &targets, reachable, adjacency);
                     };
                 if batch.len() == 1 {
                     run(&mut workers[0], &batch[0]);
@@ -1177,7 +1169,10 @@ pub(crate) fn collapse_paralogs_with(
     log::info!(
         "Paralog assignment: {walks} graph walks, {unreachable} unreachable targets skipped"
     );
-    log::debug!("Paralog distances: {parallel_walks} walks in parallel batches");
+    log::debug!(
+        "Paralog distances: {parallel_walks} walks in parallel batches, {} finished from the target side",
+        workers.iter().map(|worker| worker.joined).sum::<usize>()
+    );
     Ok(())
 }
 
@@ -1201,15 +1196,125 @@ fn paralog_reference<'a>(
 struct DistanceWorker {
     scratch: BfsScratch,
     hits: Vec<(usize, usize)>,
+    joined: usize,
 }
 
 fn distance_width(graph: &Graph<GeneNode, GeneEdge>, targets: usize) -> usize {
-    // Allow for a full frontier and geometric growth of both variable buffers.
-    // The shared adjacency cache is not replicated per worker.
-    let bytes = graph.node_bound() * size_of::<u32>()
-        + 2 * graph.node_count() * size_of::<(NodeIndex, usize)>()
+    // Both directions share one node-only queue. Charge for retained capacity
+    // even after graph contractions; adjacency is shared by all workers.
+    let bytes = graph.node_bound() * (size_of::<u32>() + 2 * size_of::<NodeIndex>())
         + 2 * targets * size_of::<(usize, usize)>();
     rayon::current_num_threads().min(1 + (1024 * 1024 * 1024) / bytes.max(1))
+}
+
+impl DistanceWorker {
+    fn walk(
+        &mut self,
+        graph: &Graph<GeneNode, GeneEdge>,
+        source: NodeIndex,
+        slots: &[usize],
+        targets: &[NodeIndex],
+        adjacency: &[OnceLock<Box<[NodeIndex]>>],
+    ) {
+        self.hits.clear();
+        let scratch = &mut self.scratch;
+        scratch.start_walk(graph.node_bound());
+        let forward = scratch.generation;
+        scratch.reached.clear();
+        scratch.reached.push(source);
+        scratch.visited_generation[source.index()] = forward;
+        if slots[source.index()] != usize::MAX {
+            self.hits.push((slots[source.index()], 0));
+        }
+        let mut start = 0;
+        let mut depth = 0;
+        while self.hits.len() < targets.len() && start < scratch.reached.len() {
+            let end = scratch.reached.len();
+            let width = end - start;
+            // The visited ball is complete through `depth`. In this undirected
+            // graph the first contact from outside is on exactly that layer.
+            // Bound all reverse probes together by the cost of a broad layer;
+            // on exhaustion discard tentative hits and resume the forward BFS.
+            if width >= targets.len().max(8) {
+                let confirmed = self.hits.len();
+                let mut budget = 3 * width;
+                for &target in targets {
+                    if scratch.visited_generation[target.index()] == forward {
+                        continue;
+                    }
+                    let extra =
+                        distance_to_ball(graph, target, forward, adjacency, scratch, &mut budget);
+                    scratch.reached.truncate(end);
+                    let Some(extra) = extra else {
+                        self.hits.truncate(confirmed);
+                        break;
+                    };
+                    self.hits.push((slots[target.index()], depth + extra));
+                }
+                if self.hits.len() == targets.len() {
+                    self.joined += 1;
+                    return;
+                }
+            }
+            depth += 1;
+            for i in start..end {
+                let node = scratch.reached[i];
+                for &child in cached_neighbors(graph, node, adjacency, &mut scratch.edge_order) {
+                    let mark = &mut scratch.visited_generation[child.index()];
+                    if *mark == forward {
+                        continue;
+                    }
+                    *mark = forward;
+                    let slot = slots[child.index()];
+                    if slot != usize::MAX {
+                        self.hits.push((slot, depth));
+                        if self.hits.len() == targets.len() {
+                            return;
+                        }
+                    }
+                    scratch.reached.push(child);
+                }
+            }
+            start = end;
+        }
+    }
+}
+
+fn distance_to_ball(
+    graph: &Graph<GeneNode, GeneEdge>,
+    target: NodeIndex,
+    forward: u32,
+    adjacency: &[OnceLock<Box<[NodeIndex]>>],
+    scratch: &mut BfsScratch,
+    budget: &mut usize,
+) -> Option<usize> {
+    // Preserve all forward marks. If generations run out, finish forward;
+    // start_walk clears the marks on rollover before the next search.
+    scratch.generation = scratch.generation.checked_add(1)?;
+    let mut start = scratch.reached.len();
+    scratch.reached.push(target);
+    scratch.visited_generation[target.index()] = scratch.generation;
+    let mut distance = 0;
+    while start < scratch.reached.len() {
+        let end = scratch.reached.len();
+        distance += 1;
+        for i in start..end {
+            let node = scratch.reached[i];
+            for &child in cached_neighbors(graph, node, adjacency, &mut scratch.edge_order) {
+                *budget = budget.checked_sub(1)?;
+                let mark = &mut scratch.visited_generation[child.index()];
+                if *mark == forward {
+                    return Some(distance);
+                }
+                if *mark != scratch.generation {
+                    *mark = scratch.generation;
+                    scratch.reached.push(child);
+                }
+            }
+        }
+        start = end;
+    }
+    None
 }
 
 fn walk_targets(
@@ -1637,6 +1742,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn two_ended_walk_preserves_distances_on_join_exhaustion_and_rollover() {
+        let mut graph = Graph::default();
+        let nodes: Vec<_> = (0..160)
+            .map(|_| graph.add_node(GeneNode::default()))
+            .collect();
+        for i in 1..=16 {
+            graph.add_edge(nodes[0], nodes[i], GeneEdge::default());
+            graph.add_edge(nodes[i], nodes[17], GeneEdge::default());
+        }
+        for i in 18..nodes.len() {
+            graph.add_edge(nodes[i - 1], nodes[i], GeneEdge::default());
+        }
+        let mut worker = DistanceWorker::default();
+        let adjacency: Vec<_> = (0..graph.node_bound()).map(|_| OnceLock::new()).collect();
+        let expected = petgraph::algo::dijkstra(&graph, nodes[0], None, |_| 1usize);
+        for last in [20, 159, 20, 20] {
+            let selected = [nodes[3], nodes[17], nodes[last]];
+            let mut slots = vec![usize::MAX; graph.node_bound()];
+            for (i, target) in selected.iter().enumerate() {
+                slots[target.index()] = i;
+            }
+            worker.walk(&graph, nodes[0], &slots, &selected, &adjacency);
+            worker.hits.sort_unstable();
+            for (slot, &node) in selected.iter().enumerate() {
+                assert_eq!(worker.hits[slot], (slot, expected[&node]));
+            }
+            assert_eq!(worker.hits.len(), selected.len());
+            if last == 159 {
+                worker.scratch.generation = u32::MAX - 2;
+            }
+        }
+        assert_eq!(worker.joined, 2);
     }
 
     #[test]

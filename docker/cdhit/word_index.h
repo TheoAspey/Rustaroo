@@ -50,6 +50,116 @@ static int first_eligible(const WordTable &table, int limit)
         [](const Sequence *rep, int length) { return rep->size > length; }) - reps.begin();
 }
 
+static bool protein_repeat_mode(const Options &opt)
+{
+    return !opt.isEST && opt.NAA == 5 && NAA1 == MAX_UAA && !opt.frag_size &&
+           !opt.has2D && !opt.store_disk && !opt.max_memory && opt.global_identity &&
+           opt.cluster_best && !opt.useDistance && opt.diff_cutoff > 0 && opt.cluster_thd >= 0.95;
+}
+
+// Count missing occurrences, not distinct words. If even the union of all
+// postings from `first` onwards cannot meet CountWords' threshold, no single
+// representative can. A short inconclusive probe falls back to CountWords.
+static bool no_protein_candidate(const WordTable &table, const Sequence &query,
+                                 int first, int required)
+{
+    if (first == table.sequences.size()) return true;
+    const int n = query.size - 4;
+    int allowed = n - required;
+    if (allowed < 0) return true;
+    const int probes = min(n, 2 * (allowed + 1));
+    const char *s = query.data;
+    int key = ((s[0] * MAX_UAA + s[1]) * MAX_UAA + s[2]) * MAX_UAA + s[3];
+    for (int i = 0; i < probes; ++i) {
+        key = key * MAX_UAA + s[i + 4];
+        const auto &row = table.indexCounts[key];
+        if ((!row.size || row.items[row.size - 1].index < first) && --allowed < 0)
+            return true;
+        key -= s[i] * NAA4;
+    }
+    return false;
+}
+
+// Only the serial inserter uses this cache. A successful best-hit query
+// keeps its data until the table is retired. Reuse its result only if no
+// appended representative can compete, including on a tie. Hash collisions
+// lose reuse, never identity checks.
+static ProteinHit &protein_slot(WordTable &table, const Sequence &query)
+{
+    if (table.protein_hits.empty()) table.protein_hits.resize(8192);
+    const size_t key = std::hash<string_view>{}(string_view(query.data, query.size));
+    return table.protein_hits[key % table.protein_hits.size()];
+}
+
+static void copy_protein_hit(Sequence &query, const Sequence &winner)
+{
+    query.identity = winner.identity;
+    query.distance = winner.distance;
+    query.cluster_id = winner.cluster_id;
+    std::copy(winner.coverage, winner.coverage + 4, query.coverage);
+}
+
+static bool reuse_protein_hit(ProteinHit &hit, const WordTable &table,
+                              Sequence &query, int required)
+{
+    const Sequence *prev = hit.query;
+    if (!prev || prev->size != query.size || memcmp(prev->data, query.data, query.size) ||
+        !no_protein_candidate(table, query, hit.checked, required)) return false;
+    hit.checked = table.sequences.size();
+    if (prev->identity > query.identity) copy_protein_hit(query, *prev);
+    return true;
+}
+
+// The input is sorted by length. Only integer links survive this pass;
+// the temporary views never outlive the sequence data.
+struct ProteinLink { int previous = -1, next = -1; };
+
+static vector<ProteinLink> protein_links(const Vector<Sequence*> &sequences)
+{
+    vector<ProteinLink> links(sequences.size());
+    std::unordered_map<string_view, int> last;
+    for (int i = 0; i < sequences.size(); ++i) {
+        const auto *seq = sequences[i];
+        if (i && sequences[i - 1]->size != seq->size) last.clear();
+        auto [entry, inserted] = last.try_emplace(string_view(seq->data, seq->size), i);
+        if (inserted) continue;
+        int &previous = entry->second;
+        links[previous].next = i;
+        links[i].previous = previous;
+        previous = i;
+    }
+    return links;
+}
+
+// The first copy in [begin,end) owns this chain for the whole parallel
+// pass. Equal starting scores see the same strict improvements in a frozen
+// table. Never propagate a tie or cross into the serial insertion range.
+static bool check_frozen(SequenceDB &db, const vector<ProteinLink> &links,
+                         int j, int begin, int end, WordTable &table,
+                         WorkingParam &param, WorkingBuffer &buf, const Options &opt)
+{
+    if (!links.empty() && links[j].previous >= begin) return false;
+    auto *query = db.sequences[j];
+    const float before = query->identity;
+    const int improved = db.CheckOne(query, table, param, buf, opt);
+    if (links.empty()) return true;
+    for (int k = links[j].next; k >= 0 && k < end; k = links[k].next) {
+        auto *other = db.sequences[k];
+        if (other->identity != before) db.CheckOne(other, table, param, buf, opt);
+        else if (improved) copy_protein_hit(*other, *query);
+    }
+    return true;
+}
+
+// CD-HIT caps a proposed block after scanning it. Never scan past the
+// first record that forces this cap. The longest remaining sequence also
+// gives an upper bound on every per-record charge, including integer rounding.
+static int protein_plan_end(int start, int n, int threads)
+{
+    const int cap = max(10000, (n - start) / (2 + threads));
+    return start + min(n - start, cap + 1);
+}
+
 // The 21^5 possible five-residue keys fit in 22 bits. Reuse the two
 // existing encoding arrays; fragments still need their unsorted backup.
 static void sort_five(int *words, int *backup, int n)

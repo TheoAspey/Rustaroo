@@ -3,7 +3,7 @@
 use bio::pattern_matching::myers::long::Myers;
 #[cfg(test)]
 use bio::pattern_matching::myers::MyersBuilder;
-use once_cell::sync::OnceCell;
+use once_cell::sync::{Lazy, OnceCell};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RefindAlignment {
@@ -20,37 +20,99 @@ pub(crate) enum WindowFilter {
     HighCoverage,
 }
 
-// Every nonterminal edit can spoil at most one disjoint 12-byte target
-// tile. A run of M real bases contains at least (M - 22) / 12 whole tiles.
-// The score uses m real bases from the last optimum but discounts terminal
-// insertions from the first. If those endpoints differ, the first precedes
-// the final column, so d <= limit <= L/8 (see align_inner). Its real span
-// M is >= min(m, 3L/8): it uses at most L/2 padding or covers the whole core.
-// Also m <= L+d <= 9L/8. If endpoints agree, M=m even with a long terminal
-// insertion. Thus with m > L/5 and < m/50 other edits, at least
-// floor(L/128) - 1 tiles must occur in the query. Collisions only add hits.
-fn has_identity_tiles(query: &[u8], core: &[u8]) -> bool {
-    fn bit(bytes: &[u8]) -> (usize, u64) {
-        let word = u64::from_le_bytes(bytes.try_into().unwrap());
-        let hash = (word.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize;
-        (hash >> 6, 1 << (hash & 63))
+struct IdentityTiles {
+    bits: Box<[u64]>,
+    edge_width: usize,
+    edge_hits: usize,
+    interior_hits: usize,
+}
+
+impl IdentityTiles {
+    fn new(query: &[u8], limit: usize) -> Self {
+        // Each nonterminal edit spoils at most one complete 12-base tile.
+        // For m real bases, the guaranteed count minus the edit allowance
+        // is smallest at the minimum m or the next multiple of 50.
+        let tiles = |m: usize| m.saturating_sub(11) / 12;
+        let intact = |m: usize| tiles(m).saturating_sub(m / 50);
+        let len = query.len();
+        let min = len / 5 + 1;
+        let required = intact(min).min(intact(min.div_ceil(50) * 50));
+        // Terminal insertions come from the first optimum, m from the last.
+        // If different, d <= limit: the first covers the whole core or uses
+        // at most len/2 padding, and m <= len+d.
+        let first_span = (len - len / 2).saturating_sub(limit);
+        let edits = (len + limit) / 50;
+        let edge_hits = required.min(tiles(first_span).saturating_sub(edits));
+        // Without padding, the first span is at least len-limit. A padded
+        // span is at one end and at most len+limit bases wide. Even if the
+        // last column discounts many insertions, m <= len-padding + m/50.
+        let interior_hits = tiles(len.saturating_sub(limit)).saturating_sub(edits);
+        let words = (len / 2).clamp(128, 1024).next_power_of_two();
+        let mut index = Self {
+            bits: vec![0; words].into_boxed_slice(),
+            edge_width: (len + limit).div_ceil(12) * 12,
+            edge_hits,
+            interior_hits,
+        };
+        for tile in query.windows(12) {
+            let (slot, mask) = index.key(tile);
+            index.bits[slot] |= mask;
+        }
+        index
     }
 
-    let mut seen = [0u64; 1024];
-    for word in query.windows(8) {
-        let (slot, mask) = bit(word);
-        seen[slot] |= mask;
+    // One word per lookup. Collisions can only send more work to alignment.
+    fn key(&self, tile: &[u8]) -> (usize, u64) {
+        let a = u64::from_le_bytes(tile[..8].try_into().unwrap());
+        let b = u64::from_le_bytes(tile[4..].try_into().unwrap());
+        let h = (a.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let mask = (1 << (h >> 58)) | (1 << ((h >> 52) & 63)) | (1 << ((h >> 46) & 63));
+        ((h >> 32) as usize & (self.bits.len() - 1), mask)
     }
-    let contains = |word: &[u8]| {
-        let (slot, mask) = bit(word);
-        seen[slot] & mask != 0
-    };
-    let mut hits = 0;
-    for tile in core.chunks_exact(12) {
-        hits += usize::from(contains(&tile[..8]) & contains(&tile[4..]));
+
+    fn count(&self, core: &[u8]) -> usize {
+        let mut hits = 0;
+        for tile in core.chunks_exact(12) {
+            let (slot, mask) = self.key(tile);
+            hits += usize::from(self.bits[slot] & mask == mask);
+        }
+        hits
     }
-    hits >= query.len() / 128 - 1
+
+    fn possible(&self, core: &[u8]) -> bool {
+        if self.edge_hits == 0 {
+            return true;
+        }
+        let core = &core[..core.len() / 12 * 12];
+        if core.len() <= 2 * self.edge_width {
+            return self.count(core) >= self.edge_hits;
+        }
+        let (left, rest) = core.split_at(self.edge_width);
+        let (middle, right) = rest.split_at(rest.len() - self.edge_width);
+        let left = self.count(left);
+        let right = self.count(right);
+        left.max(right) >= self.edge_hits || left + right + self.count(middle) >= self.interior_hits
+    }
 }
+
+// Bits 1 and 2 are distinct for A, C, G and T.
+fn quad(s: &[u8]) -> u8 {
+    ((s[0] & 6) >> 1) | ((s[1] & 6) << 1) | ((s[2] & 6) << 3) | ((s[3] & 6) << 5)
+}
+
+static QUAD_ADVANCE: Lazy<[[u8; 256]; 256]> = Lazy::new(|| {
+    std::array::from_fn(|target| {
+        std::array::from_fn(|query| {
+            let mut matched = 0;
+            for i in 0..4 {
+                if (target >> (2 * i)) & 3 == (query >> (2 * matched)) & 3 {
+                    matched += 1;
+                }
+            }
+            matched
+        })
+    })
+});
 
 fn refind_equal(a: u8, b: u8) -> bool {
     a == b
@@ -63,6 +125,8 @@ pub(crate) struct RefindMatcher {
     length: usize,
     matches_padding: bool,
     unmatched_tail: Option<usize>,
+    tiles: OnceCell<IdentityTiles>,
+    quads: OnceCell<Box<[u8]>>,
     #[cfg(test)]
     matcher: Myers<u64>,
     forward: OnceCell<GlobalPattern>,
@@ -350,6 +414,8 @@ impl RefindMatcher {
             length: query.len(),
             matches_padding: query.iter().all(|&base| refind_equal(base, b'E')),
             unmatched_tail,
+            tiles: OnceCell::new(),
+            quads: OnceCell::new(),
             #[cfg(test)]
             matcher: {
                 let mut builder = MyersBuilder::new();
@@ -375,6 +441,102 @@ impl RefindMatcher {
         } else {
             WindowFilter::Full
         }
+    }
+
+    // The earliest start excludes leading insertions. Before the last
+    // column, trailing insertions cannot include the next base: matching it
+    // would improve the optimum. Thus d - tail <= span / n <= (len + d) / n.
+    fn window_limit(&self, filter: WindowFilter) -> usize {
+        let n = match filter {
+            WindowFilter::HighIdentity => 50,
+            WindowFilter::HighCoverage => 5,
+            WindowFilter::Full => return self.length,
+        };
+        let tail = self.unmatched_tail.expect("unambiguous query");
+        (self.length + n * tail).div_ceil(n - 1)
+    }
+
+    pub(crate) fn possible_high_identity(&self, core: &[u8]) -> bool {
+        self.tiles
+            .get_or_init(|| {
+                IdentityTiles::new(&self.query, self.window_limit(WindowFilter::HighIdentity))
+            })
+            .possible(core)
+    }
+
+    fn exact_match(&self, core: &[u8]) -> Option<RefindAlignment> {
+        // A later exact match must also contain this prefix, even if
+        // it extends into the wildcard padding. Keep the last-end tie.
+        let padding = self.length / 2;
+        let prefix = &self.query[..self.length - padding];
+        let index = memchr::memmem::rfind(core, prefix)?;
+        let width = self.length.min(core.len() - index);
+        (core[index..index + width] == self.query[..width]).then_some(RefindAlignment {
+            distance: 0,
+            start: padding + index,
+            end: padding + index + self.length,
+            terminal_insertions: 0,
+        })
+    }
+
+    /// Only for unambiguous high-coverage windows where a full exact hit passes.
+    pub(crate) fn dominant_exact(&self, cores: [&[u8]; 2]) -> Option<[Option<RefindAlignment>; 2]> {
+        for strand in 0..2 {
+            if let Some(hit) = self.exact_match(cores[strand]) {
+                if hit.end <= self.length / 2 + cores[strand].len()
+                    && !self.can_tie_exact(cores[strand ^ 1])
+                {
+                    let mut result = [None; 2];
+                    result[strand] = Some(hit);
+                    return Some(result);
+                }
+            }
+        }
+        None
+    }
+
+    fn can_tie_exact(&self, core: &[u8]) -> bool {
+        const MAX_TAIL: usize = 16;
+        let len = self.length;
+        let tail = self.unmatched_tail.expect("unambiguous query");
+        if tail > MAX_TAIL {
+            return true;
+        }
+        // The high-coverage scan only returns d <= limit. At the last padded
+        // column the real span m is then < len. Otherwise terminal insertions
+        // T <= tail (see window_limit). To tie, m - d + T >= len, so the last
+        // optimum can omit at most len + d - m <= tail query bases from an
+        // exact subsequence of the real target (including padding as omissions).
+        let span = len + self.window_limit(WindowFilter::HighCoverage);
+        let quads = self
+            .quads
+            .get_or_init(|| self.query.windows(4).map(quad).collect());
+        // Every possible span fits one of these overlapping windows.
+        for start in (0..=core.len().saturating_sub(len)).step_by(len) {
+            let window = &core[start..core.len().min(start + len + span)];
+            let mut prefixes = [0usize; MAX_TAIL + 1];
+            let prefixes = &mut prefixes[..=tail];
+            for (i, prefix) in prefixes.iter_mut().enumerate() {
+                *prefix = i;
+            }
+            for chunk in window.chunks_exact(4) {
+                // Upper bound the longest prefix with k omissions. With no
+                // new omission greedy matching is optimal; with one or more,
+                // grant all four matches plus a free skip from k-1.
+                let advance = &QUAD_ADVANCE[usize::from(quad(chunk))];
+                let mut skipped = 0;
+                for prefix in &mut *prefixes {
+                    let old = *prefix;
+                    *prefix = skipped.max(old + usize::from(advance[usize::from(quads[old])]));
+                    skipped = old + 5;
+                }
+                // Include the possible trailing partial quad.
+                if prefixes[tail] + 3 >= len {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[cfg(test)]
@@ -432,39 +594,10 @@ impl RefindMatcher {
         if filter != WindowFilter::Full {
             let padding = self.length / 2;
             let core = &target[padding..target.len() - padding];
-            // A later exact match must also contain this prefix, even if
-            // it extends into the wildcard padding. Keep the last-end tie.
-            let prefix = &self.query[..self.length - padding];
-            if let Some(index) = memchr::memmem::rfind(core, prefix) {
-                let width = self.length.min(core.len() - index);
-                if core[index..index + width] == self.query[..width] {
-                    return Some(RefindAlignment {
-                        distance: 0,
-                        start: padding + index,
-                        end: padding + index + self.length,
-                        terminal_insertions: 0,
-                    });
-                }
+            if let Some(hit) = self.exact_match(core) {
+                return Some(hit);
             }
-            // Earliest start excludes leading insertions (at column zero E
-            // matches and traceback prefers insertion over a tied diagonal).
-            // Before the last column, the trailing insertions cannot include
-            // the next base: matching it would improve the optimum. Thus for
-            // distance d, d - tail <= segment_length / N <= (length + d) / N.
-            let tail = self.unmatched_tail.expect("unambiguous query");
-            let n = if filter == WindowFilter::HighIdentity {
-                50
-            } else {
-                5
-            };
-            let limit = (self.length + n * tail).div_ceil(n - 1);
-            if filter == WindowFilter::HighIdentity
-                && self.length >= 256
-                && limit <= self.length / 8
-                && !has_identity_tiles(&self.query, core)
-            {
-                return None;
-            }
+            let limit = self.window_limit(filter);
             if let Some((best, first, last)) =
                 self.single_pass_endpoints_within(target, scratch, limit)
             {
@@ -1164,14 +1297,52 @@ mod tests {
     fn identity_screen_keeps_short_padded_matches_at_every_tile_offset() {
         let mut seed = 0x1658_c704;
         let query = random_sequence(1024, b"ACGT", &mut seed);
-        assert!(!has_identity_tiles(&query, &vec![b'A'; 5000]));
+        let matcher = RefindMatcher::new(&query).unwrap();
+        assert!(!matcher.possible_high_identity(&vec![b'A'; 5000]));
         for start in 0..12 {
             let mut core = vec![b'T'; start];
             core.extend_from_slice(&query[..205]);
             for index in [15, 65, 115, 165] {
                 core[start + index] = b'A';
             }
-            assert!(has_identity_tiles(&query, &core));
+            assert!(matcher.possible_high_identity(&core));
+            let mut long = vec![b'T'; 3 * query.len()];
+            long.extend_from_slice(&core);
+            assert!(matcher.possible_high_identity(&long));
+            long.extend_from_slice(&vec![b'T'; 3 * query.len()]);
+            assert!(!matcher.possible_high_identity(&long));
+        }
+    }
+
+    #[test]
+    fn exact_winner_screen_keeps_competing_spans_across_window_boundaries() {
+        let mut seed = 0x79c6_29a1;
+        for len in [128, 129, 255, 512, 1001] {
+            let query = random_sequence(len, b"ACGT", &mut seed);
+            let matcher = RefindMatcher::new(&query).unwrap();
+            let tail = matcher.unmatched_tail.unwrap();
+            let limit = (len + 5 * tail).div_ceil(4);
+            let mut exact = query.clone();
+            exact.extend_from_slice(&query);
+            let unrelated = vec![b'A'; 3 * len];
+            let winner = matcher.dominant_exact([&unrelated, &exact]).unwrap();
+            assert_eq!(winner[0], None);
+            assert_eq!(winner[1].unwrap().start, len / 2 + len);
+            assert!(matcher.dominant_exact([&query, &query]).is_none());
+            for offset in [0, 1, len - 1, len, len + 3] {
+                let mut other = random_sequence(offset, b"ACGT", &mut seed);
+                let mut copy = query.clone();
+                for _ in 0..tail {
+                    copy.remove(seed as usize % copy.len());
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                }
+                for _ in 0..limit + tail {
+                    copy.insert(seed as usize % copy.len(), b'T');
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                }
+                other.extend(copy);
+                assert!(matcher.can_tie_exact(&other));
+            }
         }
     }
 
@@ -1218,7 +1389,13 @@ mod tests {
                 1.0 - (expected.distance - expected.terminal_insertions) as f64 / bases as f64;
             for (threshold, prop_match) in [(0.98, 0.2), (0.8, 0.7)] {
                 let filter = matcher.window_filter(threshold, prop_match);
-                let found = matcher.align_window(&target, &mut scratch, filter);
+                let found = if filter == WindowFilter::HighIdentity
+                    && !matcher.possible_high_identity(&target[n / 2..target.len() - n / 2])
+                {
+                    None
+                } else {
+                    matcher.align_window(&target, &mut scratch, filter)
+                };
                 if found.is_some() || (bases as f64 / n as f64 > prop_match && identity > threshold)
                 {
                     assert_eq!(found, Some(expected), "case {case} {filter:?}");

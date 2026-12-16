@@ -1,25 +1,37 @@
 --- a/cdhit-common.h
 +++ b/cdhit-common.h
-@@ -224,0 +225,6 @@
+@@ -44,0 +45,2 @@
++#include <string_view>
++#include <unordered_map>
+@@ -224,0 +227,11 @@
 +// Rustaroo: active-table indexes for CD-HIT 4.8.1, 2026-12-14.
++struct ProteinHit {
++	const Sequence *query = nullptr;
++	int checked = 0;
++};
++
 +struct WordPositions {
 +	uint64_t present[(MAX_UAA * MAX_UAA + 63) / 64] = {};
 +	vector<uint16_t> rows;
 +};
 +
-@@ -228,0 +235,2 @@
+@@ -228,0 +242,3 @@
 +		vector<WordPositions> positions;
 +		vector<int> populated, checked;
-@@ -251 +259 @@
++		vector<ProteinHit> protein_hits;
+@@ -251 +267 @@
 -				bool est=false, int min=0);
 +				bool est=false, int min=0, int first=0);
-@@ -469,0 +478 @@
+@@ -469,0 +486 @@
 +	uint64_t present[(MAX_UAA * MAX_UAA + 63) / 64];
-@@ -614 +623,2 @@
+@@ -602 +619 @@
+-		int  CheckOneAA( Sequence *seq, WordTable & tab, WorkingParam & par, WorkingBuffer & buf, const Options & opt );
++		int  CheckOneAA( Sequence *seq, WordTable & tab, WorkingParam & par, WorkingBuffer & buf, const Options & opt, bool inserting=false );
+@@ -614 +631,2 @@
 -		int band_width, int &band_left, int &band_center, int &band_right, int required_aa1);
 +		int band_width, int &band_left, int &band_center, int &band_right, int required_aa1,
 +		const WordPositions *positions = nullptr);
-@@ -617 +627,2 @@
+@@ -617 +635,2 @@
 -		int band_width, int &band_left, int &band_center, int &band_right, int required_aa1);
 +		int band_width, int &band_left, int &band_center, int &band_right, int required_aa1,
 +		const WordPositions *positions = nullptr);
@@ -48,21 +60,22 @@
 +	} else {
 @@ -652,0 +664 @@
 +	}
-@@ -1296 +1308,3 @@
+@@ -1296 +1308,4 @@
 -	for (i=0; i<NAAN; i++) indexCounts[i].size = 0;//Clear();
 +	positions.clear();
++	protein_hits.clear();
 +	for (int key : populated) indexCounts[key].size = 0;
 +	populated.clear();
-@@ -1308,0 +1323 @@
+@@ -1308,0 +1324 @@
 +			if (!row.size) populated.push_back(j);
-@@ -1329,0 +1345 @@
+@@ -1329,0 +1346 @@
 +			if (!row.size) populated.push_back(j);
-@@ -1364,0 +1381 @@
+@@ -1364,0 +1382 @@
 +				if (!row.size) populated.push_back(j);
-@@ -1433 +1450 @@
+@@ -1433 +1451 @@
 -	bool est, int min)
 +	bool est, int min, int first)
-@@ -1444 +1461,7 @@
+@@ -1444 +1462,7 @@
 -	int *we = & word_encodes[0];
 +	int *we = word_encodes.data();
 +	if (first == S || (est && NAA == 7 && !frag_count && min > 0 &&
@@ -71,33 +84,56 @@
 +		lookCounts[0].count = 0;
 +		return OK_FUNC;
 +	}
-@@ -1456,0 +1480,6 @@
+@@ -1456,0 +1481,6 @@
 +		if (first && k1 && ic[0].index < first) {
 +			if (ic[k1 - 1].index < first) continue;
 +			auto end = ic + k1;
 +			ic = std::lower_bound(ic, end, first, [](const IndexCount &hit, int id) { return hit.index < id; });
 +			k1 = end - ic;
 +		}
-@@ -2863 +2892,4 @@
+@@ -2597,3 +2627,3 @@
+-	vector<long long> sorting( N );
+-	for (i=0; i<N; i++) sorting[i] = ((long long)sequences[i]->index << 32) | i;
+-	std::sort( sorting.begin(), sorting.end() );
++	// Read assigns dense original indices only to retained sequences.
++	vector<int> sorting( N );
++	for (i=0; i<N; i++) sorting[sequences[i]->index] = i;
+@@ -2863 +2893,4 @@
 -	std::sort( word_encodes.begin(), word_encodes.begin() + aan_no );
 +	if (!est && NAA == 5 && NAA1 == MAX_UAA && !options.frag_size && aan_no >= 128)
 +		sort_five(word_encodes.data(), word_encodes_backup.data(), aan_no);
 +	else
 +		std::sort(word_encodes.begin(), word_encodes.begin() + aan_no);
-@@ -2878,0 +2911 @@
+@@ -2878,0 +2912 @@
 +	memset(present, 0, sizeof(present));
-@@ -2880,0 +2914 @@
+@@ -2880,0 +2915 @@
 +		present[c22 >> 6] |= uint64_t(1) << (c22 & 63);
-@@ -2895,0 +2930 @@
+@@ -2895,0 +2931 @@
 +	memset(present, 0, sizeof(present));
-@@ -2898,0 +2934 @@
+@@ -2898,0 +2935 @@
 +		present[c22 >> 6] |= uint64_t(1) << (c22 & 63);
-@@ -2939,0 +2976,4 @@
+@@ -2920 +2957,2 @@
+-	int flag = CheckOne( seq, table, param, buffer, options );
++	int flag = options.isEST ? CheckOne( seq, table, param, buffer, options )
++	                         : CheckOneAA( seq, table, param, buffer, options, true );
+@@ -2939,0 +2978,4 @@
 +				if (!options.max_memory && options.isEST && NAA == 7)
 +					table.positions.push_back(index_positions<true>(seq->data, len));
 +				if (!options.max_memory && !options.isEST && NAA <= 3)
 +					table.positions.push_back(index_positions<false>(seq->data, len));
-@@ -3110,0 +3151,9 @@
+@@ -3079,0 +3122 @@
++	const auto copies = protein_repeat_mode(options) ? protein_links(sequences) : vector<ProteinLink>();
+@@ -3092 +3135,8 @@
+-		while( m < N && (sum*redundancy) < max_seqs && items < max_items ){
++		int plan_end = N;
++		if (!options.isEST && !options.store_disk && options.diff_cutoff > 0) {
++			plan_end = protein_plan_end(i, N, T);
++			const size_t prior = plan_end - i - 1;
++			if ((sum + prior) * redundancy < max_seqs &&
++			    prior * size_t(sequences[i]->size * redundancy) < max_items) m = plan_end;
++		}
++		while( m < plan_end && (sum*redundancy) < max_seqs && items < max_items ){
+@@ -3110,0 +3161,9 @@
 +			// Sorted inputs: the last table's shortest rep cannot match
 +			// anything beyond this prefix. Keep insertion in the serial pass.
 +			int eligible = N;
@@ -107,43 +143,68 @@
 +					[&](const Sequence *s) { return upper_bound_length_rep(s->size, options) >= shortest; }) - sequences.begin();
 +			}
 +			const int check_end = min(m, eligible);
-@@ -3112 +3161 @@
+@@ -3112 +3171 @@
 -			for(int j=i; j<m; j++){
 +			for(int j=i; j<check_end; j++){
-@@ -3122 +3171,2 @@
+@@ -3116 +3175 @@
+-				CheckOne( seq, last_table, params[tid], buffers[tid], options );
++				check_frozen(*this, copies, j, i, check_end, last_table, params[tid], buffers[tid], options);
+@@ -3122 +3181,2 @@
 -			int may_stop = 0;
-+			const int tail_end = eligible <= m ? m : N;
++			const int tail_end = eligible <= m ? m : eligible + (eligible < N);
 +			int may_stop = eligible <= m;
-@@ -3128,2 +3178,2 @@
+@@ -3128,2 +3188,2 @@
 -			#pragma omp parallel for schedule( dynamic, 1 )
 -			for(int j=m-1; j<N; j++){
 +			#pragma omp parallel for schedule( dynamic, 1 ) if(tail_end > m)
 +			for(int j=m-1; j<tail_end; j++){
-@@ -3193,0 +3244,5 @@
+@@ -3131 +3191 @@
+-				if( ! stop ){
++				if( !copies.empty() || !stop ){
+@@ -3155 +3215 @@
+-						CheckOne( seq, last_table, params[tid], buffers[tid], options );
++						if (!check_frozen(*this, copies, j, m, tail_end, last_table, params[tid], buffers[tid], options)) continue;
+@@ -3193,0 +3254,5 @@
 +				if (options.isEST && NAA == 7 && !frag_size && !options.cluster_best &&
 +				    !options.long_coverage && word_table.size) {
 +					word_table.checked.resize(NAAN);
 +					for (int w = 0; w < NAAN; ++w) word_table.checked[w] = word_table.indexCounts[w].size;
 +				}
-@@ -3205,0 +3261 @@
+@@ -3205,0 +3271 @@
 +				word_table.checked.clear();
-@@ -3216,0 +3273,2 @@
+@@ -3216,0 +3283,3 @@
 +		last_table.positions.swap(word_table.positions);
 +		last_table.populated.swap(word_table.populated);
-@@ -3236,0 +3295,3 @@
++		word_table.protein_hits.clear();
+@@ -3235 +3304 @@
+-int SequenceDB::CheckOneAA( Sequence *seq, WordTable & table, WorkingParam & param, WorkingBuffer & buf, const Options & options )
++int SequenceDB::CheckOneAA( Sequence *seq, WordTable & table, WorkingParam & param, WorkingBuffer & buf, const Options & options, bool inserting )
+@@ -3236,0 +3306,3 @@
 +	// Protein best-hit mode only accepts strictly higher global identity.
 +	if (options.cluster_best && options.global_identity && !options.useDistance &&
 +	    !options.has2D && seq->identity == 1.0f) return 0;
-@@ -3292 +3353,3 @@
--	table.CountWords(aan_no, word_encodes, word_encodes_no, lookCounts, indexMapping, false, required_aan);
+@@ -3282,0 +3355,12 @@
 +	const int first = frag_size || options.has2D ? 0 : first_eligible(table, param.len_upper_bound);
++	ProteinHit *slot = nullptr;
++	if (len >= 5 && len_eff == len && protein_repeat_mode(options)) {
++		if (inserting && S) {
++			slot = &protein_slot(table, *seq);
++			const float previous = seq->identity;
++			if (reuse_protein_hit(*slot, table, *seq, required_aan)) return seq->identity > previous;
++		}
++		// An unmatched insertion still needs its encodings to populate the table.
++		if ((!inserting || seq->identity > 0) &&
++		    no_protein_candidate(table, *seq, first, required_aan)) return 0;
++	}
+@@ -3292 +3376,2 @@
+-	table.CountWords(aan_no, word_encodes, word_encodes_no, lookCounts, indexMapping, false, required_aan);
 +	table.CountWords(aan_no, word_encodes, word_encodes_no, lookCounts, indexMapping,
 +	                 false, required_aan, first);
-@@ -3350 +3413,2 @@
+@@ -3350 +3435,2 @@
 -				band_width1, band_left, band_center, band_right, required_aa1);
 +				band_width1, band_left, band_center, band_right, required_aa1,
 +				table.positions.empty() ? nullptr : &table.positions[ic->index]);
-@@ -3354 +3418,7 @@
+@@ -3354 +3440,7 @@
 -		if (options.print || aln_cover_flag) //return overlap region
 +		if (NAA == 5 && options.global_identity && len == len2 &&
 +		    band_left > -len && band_left <= 0 && band_center == 0 &&
@@ -152,12 +213,14 @@
 +		                         tiden_no, distance, talign_info))
 +			rc = OK_FUNC;
 +		else if (options.print || aln_cover_flag) //return overlap region
-@@ -3451 +3521,3 @@
+@@ -3397,0 +3490 @@
++		if (slot) *slot = {seq, S};
+@@ -3451 +3544,3 @@
 -	int skip = buf.EncodeWords( seq, options.NAA, true );
 +	int skip = options.NAA == 7 && !options.frag_size
 +	    ? encode_seven(seqi, len, word_encodes.data(), word_encodes_no.data())
 +	    : buf.EncodeWords(seq, options.NAA, true);
-@@ -3515 +3587,2 @@
+@@ -3515 +3610,2 @@
 -					band_width1, band_left, band_center, band_right, required_aa1);
 +					band_width1, band_left, band_center, band_right, required_aa1,
 +					table.positions.empty() ? nullptr : &table.positions[ic->index]);

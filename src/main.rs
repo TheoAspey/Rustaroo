@@ -387,7 +387,7 @@ fn run_rustaroo_pipeline(
 
     // Run CD-HIT. Work that neither feeds cd-hit nor depends on its result
     // runs alongside it: assembling combined_DNA_CDS.fasta and gene_data.csv
-    // and loading the compact annotation-ID map from it. Their results,
+    // and indexing the annotation IDs as the CSV is written. Their results,
     // including any error, are consumed exactly where the original computed
     // them.
     let stage_started = Instant::now();
@@ -665,8 +665,10 @@ fn run_rustaroo_pipeline(
             let gml_file = outdir_path.join("final_graph.gml");
             let mut isolate_names: Vec<_> = mems_to_isolates.iter().collect();
             isolate_names.sort_by_key(|(member, _)| *member);
-            let isolate_names: Vec<&str> =
-                isolate_names.iter().map(|(_, name)| name.as_str()).collect();
+            let isolate_names: Vec<&str> = isolate_names
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect();
             output::write_gml(&graph, &isolate_names, gml_file.to_str().unwrap())?;
             output::write_summary_stats(&graph, &outdir, all_genes.len())?;
             output::generate_common_struct_presence_absence(
@@ -713,9 +715,8 @@ struct EarlyData {
     annotation_ids: Result<(find_missing::AnnotationIds, usize)>,
 }
 
-/// Assemble combined_DNA_CDS.fasta and gene_data.csv, then read the
-/// annotation-ID map from gene_data.csv. Errors from assembly are returned;
-/// errors from the read are kept for the step that would have hit them.
+/// Assemble combined_DNA_CDS.fasta and gene_data.csv. Index the rows while
+/// they are in memory, deferring parse errors to the original consumer.
 fn prepare_alongside_clustering(
     outdir_path: &Path,
     combined_dna: &Path,
@@ -734,11 +735,22 @@ fn prepare_alongside_clustering(
         data_csv,
         "gff_file,scaffold_name,clustering_id,annotation_id,prot_sequence,dna_sequence,gene_name,description"
     )?;
+    let csv_path = data_file.to_string_lossy();
+    let mut annotation_ids = Ok((find_missing::AnnotationIds::default(), 1));
     for i in 0..genome_count {
         let csv_file = outdir_path.join(format!("input_{}.csv", i));
         if csv_file.exists() {
             let content = std::fs::read_to_string(&csv_file)?;
             write_csv_body(&mut data_csv, &content)?;
+            annotation_ids = annotation_ids.and_then(|(mut ids, mut lines)| {
+                for line in content.lines().skip(1) {
+                    lines += 1;
+                    // LineReader strips a final CR before the emitted newline.
+                    let line = line.strip_suffix('\r').unwrap_or(line);
+                    ids.insert_csv_line(&csv_path, lines, line)?;
+                }
+                Ok((ids, lines))
+            });
         }
     }
     data_csv.flush()?;
@@ -747,12 +759,6 @@ fn prepare_alongside_clustering(
         .map_err(|error| error.into_error())?
         .metadata()?
         .len();
-    let annotation_ids = find_missing::load_annotation_ids_from(
-        data_file.to_str().unwrap(),
-        Default::default(),
-        0,
-        0,
-    );
     Ok(EarlyData {
         gene_data_len,
         annotation_ids,
@@ -783,8 +789,43 @@ fn write_csv_body(out: &mut impl Write, content: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::write_csv_body;
+    use super::{find_missing, prepare_alongside_clustering, write_csv_body};
     use std::io::Write;
+
+    #[test]
+    fn combined_csv_index_matches_reload_and_defers_errors() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let dna = root.join("combined.fa");
+        let csv = root.join("gene_data.csv");
+        let path = csv.to_str().unwrap();
+        for (i, body) in ["a,s,0_0_0,first\r\n", "b,s,1_0_0,second\nb,s,0_0_0,last"]
+            .iter()
+            .enumerate()
+        {
+            std::fs::write(root.join(format!("input_{i}.dna.fa")), "")?;
+            std::fs::write(
+                root.join(format!("input_{i}.csv")),
+                format!("header\n{body}"),
+            )?;
+        }
+        let prepared = prepare_alongside_clustering(root, &dna, &csv, 2)?;
+        assert_eq!(prepared.gene_data_len, std::fs::metadata(&csv)?.len());
+        assert_eq!(
+            prepared.annotation_ids?,
+            find_missing::load_annotation_ids_from(path, Default::default(), 0, 0)?
+        );
+        std::fs::write(root.join("input_0.csv"), "header\na,s,,missing\n")?;
+        let prepared = prepare_alongside_clustering(root, &dna, &csv, 2)?;
+        assert!(std::fs::read_to_string(&csv)?.ends_with("b,s,0_0_0,last\n"));
+        assert_eq!(
+            prepared.annotation_ids.unwrap_err().to_string(),
+            find_missing::load_annotation_ids(path)
+                .unwrap_err()
+                .to_string()
+        );
+        Ok(())
+    }
 
     #[test]
     fn csv_body_copy_matches_line_loop() {
