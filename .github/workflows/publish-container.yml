@@ -55,6 +55,8 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker
 
       - name: Build release image
         uses: docker/build-push-action@v6
@@ -68,8 +70,6 @@ jobs:
           labels: |
             org.opencontainers.image.version=${{ env.VERSION }}
             org.opencontainers.image.revision=${{ env.SOURCE_REVISION }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Check image and bundled tools
         run: |
