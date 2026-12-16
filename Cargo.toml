@@ -1,6 +1,6 @@
 [package]
 name = "rustaroo"
-version = "1.2.2"
+version = "1.2.3"
 authors = ["Gerry Tonkin-Hill, Neil MacAlistair, Chris Ruis and Aaron Weimann (Rust port)"]
 edition = "2021"
 license = "MIT"

@@ -19,11 +19,18 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    env:
+      DOCKER_CONFIG: ${{ runner.temp }}/docker-config
     steps:
       - name: Check out packaging
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Initialize clean Docker config
+        run: |
+          mkdir -p "$DOCKER_CONFIG"
+          printf '{}' > "$DOCKER_CONFIG/config.json"
 
       - name: Select release
         env:

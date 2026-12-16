@@ -6,11 +6,11 @@ reference sequences, and can generate alignments.
 
 ## Build and run
 
-Run the [Rustaroo v1.2.2 release](https://github.com/TheoAspey/Rustaroo/releases/tag/v1.2.2)
+Run the [Rustaroo v1.2.3 release](https://github.com/TheoAspey/Rustaroo/releases/tag/v1.2.3)
 container (Linux/amd64) with CD-HIT and MAFFT included:
 
 ```bash
-docker run --rm ghcr.io/theoaspey/rustaroo:1.2.2 --version
+docker run --rm ghcr.io/theoaspey/rustaroo:1.2.3 --version
 ```
 
 For a local build, install stable Rust and CD-HIT. Install MAFFT or PRANK if you want alignments.
