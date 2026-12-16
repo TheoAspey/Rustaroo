@@ -1,6 +1,45 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Rustaroo's CD-HIT 4.8.1 modifications, 2026-12-14.
 
+// In a zero-centered band, identical proteins can only improve by following
+// the diagonal when every residue's self-score is positive and maximal.
+// For a single-diagonal band, verify the traceback's endpoint conditions.
+static bool diagonal_protein_hit(const char *a, const char *b, int length,
+                                 bool single, const ScoreMatrix &scores,
+                                 int &identical, float &distance, int *coverage)
+{
+    if (length < 2 || a[0] != b[0]) return false;
+    int matches = length;
+    if (!single) {
+        if (scores.gap >= 0 || scores.ext_gap >= 0 || memcmp(a, b, length)) return false;
+        unsigned seen = 0;
+        for (int i = 0; i < length; ++i) {
+            const unsigned key = a[i];
+            if (seen & (1u << key)) continue;
+            seen |= 1u << key;
+            const int *row = scores.matrix[key];
+            if (row[key] <= 0 || row[key] < *std::max_element(row, row + MAX_AA)) return false;
+        }
+    } else {
+        const int first = scores.matrix[int(a[0])][int(b[0])];
+        if (first <= 0) return false;
+        int64_t score = first + 4, peak = score;
+        for (int i = 1; i < length; ++i) {
+            const int s = scores.matrix[int(a[i])][int(b[i])];
+            score += s + (s > 0 ? 4 : 0);
+            if (score <= first + 4) return false;
+            peak = max(peak, score);
+            matches -= a[i] != b[i];
+        }
+        if (score != peak) return false;
+    }
+    identical = matches;
+    distance = (length - matches) / float(length);
+    coverage[0] = coverage[2] = coverage[4] = 0;
+    coverage[1] = coverage[3] = length - 1;
+    return true;
+}
+
 // Representatives are appended longest first, and postings in representative
 // order. Removing a length-ineligible prefix leaves every eligible tie intact.
 static int first_eligible(const WordTable &table, int limit)

@@ -87,6 +87,29 @@ int main()
 
     InitNAA(MAX_UAA);
     options.isEST = false;
+    // Compare the shortcut with the original traceback for single- and
+    // wider-band identical proteins, including ambiguous residues.
+    int shortcuts[2] = {};
+    for (int n = 2; n <= 512; ++n) {
+        query.Resize(n);
+        rep.Resize(n);
+        for (int i = 0; i < n; ++i)
+            query.data[i] = rep.data[i] = rng() % (n % 3 ? MAX_UAA : 20);
+        if (n % 3) rep.data[n / 2] = rng() % MAX_UAA;
+        if (n % 5 == 0) rep.data[n - 1] = 0;
+        int hits, expected, score, length, info[5], actual[5];
+        float distance, original;
+        for (int band : {0, min(10, n - 1)}) {
+            if (!diagonal_protein_hit(query.data, rep.data, n, band == 0, mat,
+                                      hits, distance, actual)) continue;
+            ++shortcuts[band != 0];
+            assert(local_band_align(query.data, rep.data, n, n, mat, score, expected,
+                                    length, original, info, -band, 0, band, buf) == OK_FUNC);
+            assert(hits == expected && distance == original &&
+                   std::equal(info, info + 5, actual));
+        }
+    }
+    for (int count : shortcuts) assert(count > 0 && count < 511);
     options.NAA = 2;
     WordTable protein(2, NAA2);
     for (int trial = 0; trial < 40; ++trial) {

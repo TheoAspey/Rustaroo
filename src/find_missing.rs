@@ -151,6 +151,12 @@ pub fn find_missing_with_ids(
         stats.misses,
         stats.evictions
     );
+    log::debug!(
+        "Refind cache: {} contended shard locks, {} insert races, {} charged bytes",
+        stats.contended,
+        stats.races,
+        stats.charged_bytes
+    );
     progress.finish_with_message("searches complete");
     drop(search_list);
     drop(merged_sequences);
@@ -486,26 +492,35 @@ static PACKED_QUADS: [u32; 256] = {
 impl PackedWindow {
     fn new(target: &str) -> Self {
         let bytes = target.as_bytes();
-        if bytes.iter().all(|&base| BASE_CODES[usize::from(base)] < 4) {
-            let data = bytes
-                .chunks(4)
-                .map(|chunk| {
-                    chunk.iter().enumerate().fold(0u8, |packed, (k, &base)| {
-                        packed | (BASE_CODES[usize::from(base)] << (2 * k))
-                    })
-                })
-                .collect();
-            Self {
-                len: bytes.len(),
-                packed: true,
-                data,
+        let mut data = Vec::with_capacity(bytes.len().div_ceil(4));
+        let mut chunks = bytes.chunks_exact(4);
+        let mut invalid = 0;
+        for chunk in &mut chunks {
+            let a = BASE_CODES[chunk[0] as usize];
+            let b = BASE_CODES[chunk[1] as usize];
+            let c = BASE_CODES[chunk[2] as usize];
+            let d = BASE_CODES[chunk[3] as usize];
+            invalid |= a | b | c | d;
+            data.push(a | b << 2 | c << 4 | d << 6);
+        }
+        if !chunks.remainder().is_empty() {
+            let mut tail = 0;
+            for (i, &base) in chunks.remainder().iter().enumerate() {
+                let code = BASE_CODES[base as usize];
+                invalid |= code;
+                tail |= code << (2 * i);
             }
-        } else {
-            Self {
-                len: bytes.len(),
-                packed: false,
-                data: bytes.into(),
-            }
+            data.push(tail);
+        }
+        let packed = invalid < 4;
+        Self {
+            len: bytes.len(),
+            packed,
+            data: if packed {
+                data.into_boxed_slice()
+            } else {
+                bytes.into()
+            },
         }
     }
 
@@ -546,6 +561,8 @@ struct AlignmentShard {
     hits: usize,
     misses: usize,
     evictions: usize,
+    contended: usize,
+    races: usize,
 }
 
 #[derive(Default)]
@@ -553,6 +570,9 @@ struct AlignmentStats {
     hits: usize,
     misses: usize,
     evictions: usize,
+    contended: usize,
+    races: usize,
+    charged_bytes: usize,
 }
 
 struct AlignmentCache {
@@ -592,7 +612,14 @@ impl AlignmentCache {
         align: impl FnOnce() -> StrandAlignments,
     ) -> StrandAlignments {
         let shard = &self.shards[key as usize % self.shards.len()];
-        let mut state = shard.lock();
+        let lock = || {
+            shard.try_lock().unwrap_or_else(|| {
+                let mut state = shard.lock();
+                state.contended += 1;
+                state
+            })
+        };
+        let mut state = lock();
         if let Some(window) = state.windows.get_mut(&key) {
             if window.query_id == query_id && window.target.matches(target) {
                 window.reused = true;
@@ -615,11 +642,12 @@ impl AlignmentCache {
         if charge > self.shard_budget {
             return align();
         }
-        let mut state = shard.lock();
+        let mut state = lock();
         if let Some(window) = state.windows.get_mut(&key) {
             if window.query_id == query_id && window.target.matches(target) {
                 window.reused = true;
                 let result = Arc::clone(&window.result);
+                state.races += 1;
                 drop(state);
                 return *result.get_or_init(align);
             }
@@ -663,6 +691,9 @@ impl AlignmentCache {
             stats.hits += state.hits;
             stats.misses += state.misses;
             stats.evictions += state.evictions;
+            stats.contended += state.contended;
+            stats.races += state.races;
+            stats.charged_bytes += state.charged_bytes;
         }
         stats
     }

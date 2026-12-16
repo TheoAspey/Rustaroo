@@ -143,12 +143,21 @@
 -				band_width1, band_left, band_center, band_right, required_aa1);
 +				band_width1, band_left, band_center, band_right, required_aa1,
 +				table.positions.empty() ? nullptr : &table.positions[ic->index]);
-@@ -3451 +3515,3 @@
+@@ -3354 +3418,7 @@
+-		if (options.print || aln_cover_flag) //return overlap region
++		if (NAA == 5 && options.global_identity && len == len2 &&
++		    band_left > -len && band_left <= 0 && band_center == 0 &&
++		    band_right >= 0 && band_right < len2 &&
++		    diagonal_protein_hit(seqi, seqj, len, band_left == band_right, mat,
++		                         tiden_no, distance, talign_info))
++			rc = OK_FUNC;
++		else if (options.print || aln_cover_flag) //return overlap region
+@@ -3451 +3521,3 @@
 -	int skip = buf.EncodeWords( seq, options.NAA, true );
 +	int skip = options.NAA == 7 && !options.frag_size
 +	    ? encode_seven(seqi, len, word_encodes.data(), word_encodes_no.data())
 +	    : buf.EncodeWords(seq, options.NAA, true);
-@@ -3515 +3581,2 @@
+@@ -3515 +3587,2 @@
 -					band_width1, band_left, band_center, band_right, required_aa1);
 +					band_width1, band_left, band_center, band_right, required_aa1,
 +					table.positions.empty() ? nullptr : &table.positions[ic->index]);

@@ -5,6 +5,7 @@ use crate::network::{GeneEdge, GeneNode, Graph};
 use anyhow::{bail, Context, Result};
 use bio::pattern_matching::myers::{long::Myers, MyersBuilder};
 use petgraph::graph::NodeIndex;
+use petgraph::visit::NodeIndexable;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -25,6 +26,137 @@ pub(crate) struct ClusterScratch {
     parent: Vec<usize>,
     sizes: Vec<usize>,
     groups: Vec<usize>,
+}
+
+/// Centroids with the same single owner always occur together in a local
+/// search. Contract those keys, not whole connected components: paths via
+/// a node outside the neighbourhood must not connect two local families.
+pub(crate) struct FamilyLinks {
+    keys: Vec<Vec<usize>>,
+    links: Vec<Vec<usize>>,
+}
+
+impl FamilyLinks {
+    pub(crate) fn new(graph: &Graph<GeneNode, GeneEdge>, index: &FamilyIndex) -> Result<Self> {
+        let mut keys = vec![Vec::new(); graph.node_bound()];
+        for node in graph.node_indices() {
+            for name in &graph[node].centroid {
+                let id = *index.centroid_to_index.get(name).with_context(|| {
+                    format!("Missing centroid in family similarity index: {}", name)
+                })?;
+                if id >= index.close.len() {
+                    bail!("Invalid family similarity index {id} for centroid {name}");
+                }
+                keys[node.index()].push(id);
+            }
+        }
+        let links = Self::project(&mut keys, &index.close);
+        Ok(Self { keys, links })
+    }
+
+    pub(crate) fn compact(&mut self) {
+        self.links = Self::project(&mut self.keys, &self.links);
+    }
+
+    fn project<'a, R>(nodes: &mut [Vec<usize>], rows: &'a [R]) -> Vec<Vec<usize>>
+    where
+        &'a R: IntoIterator<Item = &'a usize>,
+    {
+        let mut occurrences = vec![0usize; rows.len()];
+        for &id in nodes.iter().flatten() {
+            occurrences[id] += 1;
+        }
+        let mut remap = vec![usize::MAX; rows.len()];
+        let mut links = Vec::new();
+        for keys in nodes {
+            let mut private = None;
+            for id in keys.iter_mut() {
+                let mapped = &mut remap[*id];
+                if *mapped == usize::MAX {
+                    let mut allocate = || {
+                        links.push(Vec::new());
+                        links.len() - 1
+                    };
+                    *mapped = if occurrences[*id] == 1 {
+                        *private.get_or_insert_with(allocate)
+                    } else {
+                        allocate()
+                    };
+                }
+                *id = *mapped;
+            }
+            keys.sort_unstable();
+            keys.dedup();
+        }
+        for (old, row) in rows.iter().enumerate() {
+            let from = remap[old];
+            if from == usize::MAX {
+                continue;
+            }
+            for &to in row {
+                if let Some(&other) = remap.get(to) {
+                    if other != usize::MAX && other != from {
+                        // A link in either direction produces the same union.
+                        links[from.min(other)].push(from.max(other));
+                    }
+                }
+            }
+        }
+        links.par_iter_mut().for_each(|row| {
+            row.sort_unstable();
+            row.dedup();
+            row.shrink_to_fit();
+        });
+        links
+    }
+
+    pub(crate) fn merge(&mut self, cluster: &[NodeIndex], merged: NodeIndex) {
+        let mut keys = Vec::new();
+        for node in cluster {
+            keys.extend(std::mem::take(&mut self.keys[node.index()]));
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        if merged.index() >= self.keys.len() {
+            self.keys.resize_with(merged.index() + 1, Vec::new);
+        }
+        self.keys[merged.index()] = keys;
+    }
+
+    pub(crate) fn clusters(
+        &self,
+        nodes: &[NodeIndex],
+        scratch: &mut ClusterScratch,
+    ) -> Vec<Vec<NodeIndex>> {
+        scratch.begin(self.links.len(), nodes.len());
+        for (position, node) in nodes.iter().enumerate() {
+            for &key in &self.keys[node.index()] {
+                scratch.add(key, position);
+            }
+        }
+        for &key in &scratch.touched {
+            let row = &self.links[key];
+            if row.len() > scratch.touched.len().saturating_mul(16) {
+                for &other in &scratch.touched {
+                    if row.binary_search(&other).is_ok() {
+                        join(
+                            &mut scratch.parent,
+                            scratch.first[key],
+                            scratch.first[other],
+                        );
+                    }
+                }
+            } else {
+                for &other in row {
+                    let pos = scratch.first[other];
+                    if pos != usize::MAX {
+                        join(&mut scratch.parent, scratch.first[key], pos);
+                    }
+                }
+            }
+        }
+        scratch.finish(nodes, false)
+    }
 }
 
 impl FamilyIndex {
@@ -196,53 +328,24 @@ impl FamilyIndex {
         graph: &Graph<GeneNode, GeneEdge>,
         nodes: &[NodeIndex],
     ) -> Result<Vec<Vec<NodeIndex>>> {
-        self.local_components(graph, nodes, true, &mut ClusterScratch::default())
-    }
-
-    pub(crate) fn mergeable_clusters(
-        &self,
-        graph: &Graph<GeneNode, GeneEdge>,
-        nodes: &[NodeIndex],
-        scratch: &mut ClusterScratch,
-    ) -> Result<Vec<Vec<NodeIndex>>> {
-        self.local_components(graph, nodes, false, scratch)
-    }
-
-    fn local_components(
-        &self,
-        graph: &Graph<GeneNode, GeneEdge>,
-        nodes: &[NodeIndex],
-        include_singletons: bool,
-        scratch: &mut ClusterScratch,
-    ) -> Result<Vec<Vec<NodeIndex>>> {
-        let ClusterScratch {
-            first,
-            touched,
-            parent,
-            sizes,
-            groups,
-        } = scratch;
-        for id in touched.drain(..) {
-            first[id] = usize::MAX;
-        }
-        first.resize(self.close.len(), usize::MAX);
-        parent.clear();
-        parent.extend(0..nodes.len());
+        let mut scratch = ClusterScratch::default();
+        scratch.begin(self.close.len(), nodes.len());
         for (position, &node) in nodes.iter().enumerate() {
             for centroid in &graph[node].centroid {
                 let index = *self.centroid_to_index.get(centroid).with_context(|| {
                     format!("Missing centroid in family similarity index: {}", centroid)
                 })?;
-                if first[index] == usize::MAX {
-                    first[index] = position;
-                    touched.push(index);
-                } else {
-                    join(parent, first[index], position);
-                }
+                scratch.add(index, position);
             }
         }
         // Union order can change the root, not the partition. Emit components
         // and their members in input order below, never in root order.
+        let ClusterScratch {
+            first,
+            touched,
+            parent,
+            ..
+        } = &mut scratch;
         for &centroid in touched.iter() {
             if self.close[centroid].len() <= touched.len() {
                 for &neighbor in &self.close[centroid] {
@@ -260,6 +363,36 @@ impl FamilyIndex {
                 }
             }
         }
+        Ok(scratch.finish(nodes, true))
+    }
+}
+
+impl ClusterScratch {
+    fn begin(&mut self, keys: usize, nodes: usize) {
+        for id in self.touched.drain(..) {
+            self.first[id] = usize::MAX;
+        }
+        self.first.resize(keys, usize::MAX);
+        self.parent.clear();
+        self.parent.extend(0..nodes);
+    }
+
+    fn add(&mut self, key: usize, position: usize) {
+        if self.first[key] == usize::MAX {
+            self.first[key] = position;
+            self.touched.push(key);
+        } else {
+            join(&mut self.parent, self.first[key], position);
+        }
+    }
+
+    fn finish(&mut self, nodes: &[NodeIndex], include_singletons: bool) -> Vec<Vec<NodeIndex>> {
+        let Self {
+            parent,
+            sizes,
+            groups,
+            ..
+        } = self;
         sizes.clear();
         sizes.resize(nodes.len(), 0);
         for position in 0..nodes.len() {
@@ -281,7 +414,7 @@ impl FamilyIndex {
             }
             result[groups[r]].push(node);
         }
-        Ok(result)
+        result
     }
 }
 
@@ -528,6 +661,66 @@ mod tests {
     }
 
     #[test]
+    fn projected_links_match_induced_components_before_and_after_slot_reuse() -> Result<()> {
+        let mut graph = Graph::default();
+        let mut nodes = Vec::new();
+        for names in ["ab", "bc", "de", "f", "gh", "i"] {
+            nodes.push(graph.add_node(GeneNode {
+                centroid: names.chars().map(|c| c.to_string()).collect(),
+                ..Default::default()
+            }));
+        }
+        let mut index = FamilyIndex {
+            centroid_to_index: ('a'..='i')
+                .enumerate()
+                .map(|(i, c)| (c.to_string(), i))
+                .collect(),
+            close: vec![HashSet::new(); 9],
+        };
+        for (from, to) in [(0, 2), (3, 0), (4, 5), (5, 6), (7, 6), (8, 1), (8, 3)] {
+            index.close[from].insert(to);
+        }
+        let mut links = FamilyLinks::new(&graph, &index)?;
+        let mut scratch = ClusterScratch::default();
+        for step in 0..=2 {
+            for compact in [false, true] {
+                if compact {
+                    links.compact();
+                }
+                for mask in 0..(1 << nodes.len()) {
+                    let local: Vec<_> = nodes
+                        .iter()
+                        .rev()
+                        .enumerate()
+                        .filter(|(i, _)| mask & (1 << i) != 0)
+                        .map(|(_, &node)| node)
+                        .collect();
+                    let mut expected = index.clusters(&graph, &local)?;
+                    expected.retain(|group| group.len() > 1);
+                    assert_eq!(links.clusters(&local, &mut scratch), expected);
+                }
+            }
+            if step < 2 {
+                let pair = [nodes.remove(0), nodes.remove(0)];
+                let centroid = pair
+                    .iter()
+                    .flat_map(|&n| graph[n].centroid.clone())
+                    .collect();
+                let merged = graph.add_node(GeneNode {
+                    centroid,
+                    ..Default::default()
+                });
+                for node in pair {
+                    graph.remove_node(node);
+                }
+                nodes.push(merged);
+                links.merge(&pair, merged);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn clustering_ignores_nonlocal_neighbours_and_keeps_node_order() {
         let mut graph = Graph::default();
         let a = graph.add_node(GeneNode {
@@ -558,16 +751,9 @@ mod tests {
             index.clusters(&graph, &[c, a, b]).unwrap(),
             vec![vec![c], vec![a, b]]
         );
+        let links = FamilyLinks::new(&graph, &index).unwrap();
         let mut scratch = ClusterScratch::default();
-        assert_eq!(
-            index
-                .mergeable_clusters(&graph, &[c, a, b], &mut scratch)
-                .unwrap(),
-            vec![vec![a, b]]
-        );
-        assert!(index
-            .mergeable_clusters(&graph, &[c, b], &mut scratch)
-            .unwrap()
-            .is_empty());
+        assert_eq!(links.clusters(&[c, a, b], &mut scratch), vec![vec![a, b]]);
+        assert!(links.clusters(&[c, b], &mut scratch).is_empty());
     }
 }
