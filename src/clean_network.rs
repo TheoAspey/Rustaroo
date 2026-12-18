@@ -12,7 +12,7 @@ use petgraph::graph::{EdgeIndex, NodeIndex};
 use petgraph::unionfind::UnionFind;
 use petgraph::visit::{EdgeRef, IntoEdgeReferences, NodeIndexable};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::mem::size_of;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -86,6 +86,9 @@ struct BfsScratch {
     queue: VecDeque<(NodeIndex, usize)>,
     edges: Vec<(NodeIndex, NodeIndex, usize)>,
     reached: Vec<NodeIndex>,
+    owner: Vec<u32>,
+    aux_generation: Vec<u32>,
+    frontier: Vec<NodeIndex>,
     adjacency: Option<Vec<OnceLock<Box<[NodeIndex]>>>>,
     edge_order: Vec<(u64, EdgeIndex, NodeIndex)>,
 }
@@ -520,6 +523,8 @@ struct Neighborhood {
     order: usize,
     nodes: Vec<NodeIndex>,
     clusters: Vec<Vec<NodeIndex>>,
+    resolved_merges: Vec<Vec<NodeIndex>>,
+    resolved_valid: bool,
 }
 
 fn is_center(graph: &Graph<GeneNode, GeneEdge>, order: usize, node: NodeIndex) -> bool {
@@ -614,7 +619,20 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
     // Each worker has a centroid-to-position table, not a copy of the graph.
     let table_bytes = index.close.len().max(1) * size_of::<usize>();
     let width = rayon::current_num_threads().min(1 + (256 * 1024 * 1024) / table_bytes);
-    let mut workers: Vec<_> = (0..width).map(|_| ClusterScratch::default()).collect();
+    struct WorkerScratch {
+        cluster: ClusterScratch,
+        conflicts: ConflictScratch,
+        edge_counts: EdgeMemberCounts,
+        split_cache: fxhash::HashMap<(NodeIndex, NodeIndex), (usize, bool)>,
+    }
+    let mut workers: Vec<_> = (0..width)
+        .map(|_| WorkerScratch {
+            cluster: ClusterScratch::default(),
+            conflicts: ConflictScratch::default(),
+            edge_counts: EdgeMemberCounts::default(),
+            split_cache: fxhash::HashMap::default(),
+        })
+        .collect();
     let mut batch = Vec::<Neighborhood>::new();
     let mut conflicts = ConflictScratch::default();
     let mut compacted_at = state.next_order;
@@ -664,7 +682,6 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
                 let mut volume = 0;
                 let started = Instant::now();
                 for (order, node) in pending.by_ref() {
-                    // Contraction cannot increase the degree of a surviving node.
                     if !is_center(graph, order, node) {
                         continue;
                     }
@@ -684,29 +701,60 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
                 let started = Instant::now();
                 let ready = &mut batch[..count];
                 if count > 1 && volume >= 2048 {
-                    let chunk = count.div_ceil(width);
-                    ready
-                        .par_chunks_mut(chunk)
-                        .zip(&mut workers)
-                        .for_each(|(jobs, scratch)| {
-                            for job in jobs {
-                                job.clusters = state.links.clusters(&job.nodes, scratch);
+                    let graph_ref = &*graph;
+                    let state_ref = &state;
+                    let mut order_idx: Vec<usize> = (0..count).collect();
+                    order_idx.sort_unstable_by_key(|&i| std::cmp::Reverse(ready[i].nodes.len()));
+                    let next_job = std::sync::atomic::AtomicUsize::new(0);
+                    struct SyncPtr(*mut Neighborhood);
+                    unsafe impl Sync for SyncPtr {}
+                    let base = SyncPtr(ready.as_mut_ptr());
+                    let base_ref = &base;
+                    workers.par_iter_mut().for_each(|w| {
+                        loop {
+                            let slot = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if slot >= order_idx.len() {
+                                break;
                             }
-                        });
+                            let idx = order_idx[slot];
+                            // SAFETY: each idx in 0..count is claimed by at most one worker.
+                            let job: &mut Neighborhood = unsafe { &mut *base_ref.0.add(idx) };
+                            job.clusters = state_ref.links.clusters(&job.nodes, &mut w.cluster);
+                            job.resolved_merges.clear();
+                            for cluster in &job.clusters {
+                                resolve_readonly(
+                                    graph_ref,
+                                    index,
+                                    state_ref,
+                                    cluster.clone(),
+                                    outlier_support,
+                                    &mut w.conflicts,
+                                    &mut w.edge_counts,
+                                    &mut w.split_cache,
+                                    &mut job.resolved_merges,
+                                );
+                            }
+                            job.resolved_valid = true;
+                        }
+                    });
                 } else {
                     for job in ready.iter_mut() {
                         job.clusters = state.links.clusters(&job.nodes, &mut components);
+                        job.resolved_merges.clear();
+                        job.resolved_valid = false;
                     }
                 }
                 cluster_time += started.elapsed();
 
                 for job in ready {
+                    let mut stale_bfs = false;
                     if job.stale(graph, &state, revision) {
                         let node = *job.nodes.last().expect("Center is appended last");
                         if !is_center(graph, job.order, node) {
                             continue;
                         }
                         recomputed += 1;
+                        stale_bfs = true;
                         let started = Instant::now();
                         job.collect(graph, node, depth, &mut state.bfs);
                         bfs_time += started.elapsed();
@@ -717,15 +765,47 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
                     centers_examined += 1;
                     neighborhood_nodes += job.nodes.len();
                     let started = Instant::now();
-                    for cluster in job.clusters.drain(..) {
-                        state.resolve(
-                            graph,
-                            index,
-                            cluster,
-                            outlier_support,
-                            &mut conflicts,
-                            &mut search_space,
-                        )?;
+                    let can_use_precomputed = !stale_bfs
+                        && job.resolved_valid
+                        && (state.next_order == revision
+                            || job.clusters.iter().all(|c| {
+                                c.iter()
+                                    .all(|&n| state.splits.changed[n.index()] <= revision)
+                            }));
+                    if can_use_precomputed {
+                        if !job.resolved_merges.is_empty() {
+                            // If a batch has multiple clusters within one center,
+                            // committing an earlier merge can alter nodes in a later
+                            // cluster; only fast-commit when clusters are disjoint
+                            // from any earlier merge in this center (or single merge).
+                            if job.resolved_merges.len() == 1 {
+                                let component = job.resolved_merges.pop().unwrap();
+                                state.merge(graph, &component, &mut search_space)?;
+                            } else {
+                                for cluster in job.clusters.drain(..) {
+                                    state.resolve(
+                                        graph,
+                                        index,
+                                        cluster,
+                                        outlier_support,
+                                        &mut conflicts,
+                                        &mut search_space,
+                                    )?;
+                                }
+                            }
+                        }
+                        job.clusters.clear();
+                    } else {
+                        for cluster in job.clusters.drain(..) {
+                            state.resolve(
+                                graph,
+                                index,
+                                cluster,
+                                outlier_support,
+                                &mut conflicts,
+                                &mut search_space,
+                            )?;
+                        }
                     }
                     resolve_time += started.elapsed();
                 }
@@ -764,6 +844,112 @@ struct ConflictScratch {
     counts: MemberCounts,
     subset: Vec<NodeIndex>,
     components: ClusterScratch,
+}
+
+fn resolve_readonly(
+    graph: &Graph<GeneNode, GeneEdge>,
+    index: &FamilyIndex,
+    state: &FamilyState,
+    mut cluster: Vec<NodeIndex>,
+    outlier_support: f64,
+    scratch: &mut ConflictScratch,
+    edge_counts: &mut EdgeMemberCounts,
+    split_cache: &mut fxhash::HashMap<(NodeIndex, NodeIndex), (usize, bool)>,
+    out_merges: &mut Vec<Vec<NodeIndex>>,
+) {
+    let (singletons, total) = scratch.counts.count(&state.masks, &cluster);
+    if singletons == total {
+        out_merges.push(cluster);
+        return;
+    }
+    cluster.sort_by_key(|&node| std::cmp::Reverse(graph[node].size));
+    let allow_splits = singletons as f64 / total as f64 >= outlier_support;
+    let subset = &mut scratch.subset;
+    while cluster.len() > 1 {
+        let first = cluster[0];
+        subset.clear();
+        cluster.retain(|&second| {
+            let selected = first == second
+                || state.masks[first.index()].is_disjoint(&state.masks[second.index()])
+                || (allow_splits && {
+                    let rev = state.splits.changed[first.index()]
+                        .max(state.splits.changed[second.index()]);
+                    let pair = (first, second);
+                    if let Some(&(stamp, val)) = state.splits.results.get(&pair) {
+                        if stamp == rev {
+                            val
+                        } else if let Some(&(stamp, val)) = split_cache.get(&pair) {
+                            if stamp == rev {
+                                val
+                            } else {
+                                let val = split_gene_merge_allowed(
+                                    graph,
+                                    index,
+                                    &state.node_members,
+                                    first,
+                                    second,
+                                    edge_counts,
+                                );
+                                split_cache.insert(pair, (rev, val));
+                                val
+                            }
+                        } else {
+                            let val = split_gene_merge_allowed(
+                                graph,
+                                index,
+                                &state.node_members,
+                                first,
+                                second,
+                                edge_counts,
+                            );
+                            if split_cache.len() >= 131_072 {
+                                split_cache.clear();
+                            }
+                            split_cache.insert(pair, (rev, val));
+                            val
+                        }
+                    } else if let Some(&(stamp, val)) = split_cache.get(&pair) {
+                        if stamp == rev {
+                            val
+                        } else {
+                            let val = split_gene_merge_allowed(
+                                graph,
+                                index,
+                                &state.node_members,
+                                first,
+                                second,
+                                edge_counts,
+                            );
+                            split_cache.insert(pair, (rev, val));
+                            val
+                        }
+                    } else {
+                        let val = split_gene_merge_allowed(
+                            graph,
+                            index,
+                            &state.node_members,
+                            first,
+                            second,
+                            edge_counts,
+                        );
+                        if split_cache.len() >= 131_072 {
+                            split_cache.clear();
+                        }
+                        split_cache.insert(pair, (rev, val));
+                        val
+                    }
+                });
+            if selected {
+                subset.push(second);
+            }
+            !selected
+        });
+        if subset.len() > 1 {
+            for component in state.links.clusters(subset, &mut scratch.components) {
+                out_merges.push(component);
+            }
+        }
+    }
 }
 
 impl FamilyState {
@@ -855,10 +1041,42 @@ fn logical_node_key(graph: &Graph<GeneNode, GeneEdge>, node: NodeIndex) -> (usiz
     (graph[node].creation_order, node)
 }
 
+#[derive(Default)]
+struct EdgeMemberCounts {
+    epoch: u32,
+    entries: Vec<(u32, u8)>,
+}
+
+impl EdgeMemberCounts {
+    #[inline]
+    fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.entries.fill((0, 0));
+            self.epoch = 1;
+        }
+    }
+
+    #[inline]
+    fn inc(&mut self, member: usize) -> u8 {
+        if member >= self.entries.len() {
+            self.entries.resize(member + 1, (0, 0));
+        }
+        let slot = &mut self.entries[member];
+        if slot.0 != self.epoch {
+            *slot = (self.epoch, 1);
+            1
+        } else {
+            slot.1 += 1;
+            slot.1
+        }
+    }
+}
+
 struct SplitChecks {
     changed: Vec<usize>,
     results: fxhash::HashMap<(NodeIndex, NodeIndex), (usize, bool)>,
-    edge_counts: fxhash::HashMap<usize, u8>,
+    edge_counts: EdgeMemberCounts,
 }
 
 impl SplitChecks {
@@ -866,7 +1084,7 @@ impl SplitChecks {
         Self {
             changed: vec![0; bound],
             results: fxhash::HashMap::default(),
-            edge_counts: fxhash::HashMap::default(),
+            edge_counts: EdgeMemberCounts::default(),
         }
     }
 
@@ -918,7 +1136,7 @@ fn split_gene_merge_allowed(
     node_members: &[Box<[(usize, usize)]>],
     first: NodeIndex,
     second: NodeIndex,
-    edge_member_count: &mut fxhash::HashMap<usize, u8>,
+    edge_member_count: &mut EdgeMemberCounts,
 ) -> bool {
     if graph[first]
         .centroid
@@ -927,7 +1145,7 @@ fn split_gene_merge_allowed(
     {
         return false;
     }
-    edge_member_count.clear();
+    edge_member_count.reset();
     for node in [first, second] {
         for edge in graph.edges(node) {
             // Each shared edge was visited from first, including parallel edges.
@@ -935,9 +1153,7 @@ fn split_gene_merge_allowed(
                 continue;
             }
             for &member in &edge.weight().members {
-                let count = edge_member_count.entry(member).or_default();
-                *count += 1;
-                if *count > 3 {
+                if edge_member_count.inc(member) > 3 {
                     return false;
                 }
             }
@@ -971,7 +1187,10 @@ pub fn collapse_paralogs(
     collapse_paralogs_with(graph, centroid_context, |_, _| {})
 }
 
-pub(crate) fn collapse_paralogs_with(
+/// Original 1.2.4 per-reference paralog assignment: the test oracle for
+/// collapse_paralogs_nearest.
+#[cfg(test)]
+fn collapse_paralogs_legacy(
     graph: &mut Graph<GeneNode, GeneEdge>,
     centroid_context: &HashMap<String, Vec<(NodeIndex, usize)>>,
     mut prepare: impl FnMut(&mut Graph<GeneNode, GeneEdge>, &[(NodeIndex, usize)]),
@@ -1037,7 +1256,7 @@ pub(crate) fn collapse_paralogs_with(
                 }
             }
         }
-        let mut distances = vec![BinaryHeap::new(); limits.len()];
+        let mut distances = vec![std::collections::BinaryHeap::new(); limits.len()];
         scratch.ensure_adjacency(graph.node_bound());
         let adjacency = scratch
             .adjacency
@@ -1056,7 +1275,7 @@ pub(crate) fn collapse_paralogs_with(
                 .sum();
             unreachable += limits.len() - reachable;
             walks += usize::from(reachable != 0);
-            walk_targets(
+            walk_targets_legacy(
                 graph,
                 references,
                 &targets,
@@ -1176,6 +1395,764 @@ pub(crate) fn collapse_paralogs_with(
     Ok(())
 }
 
+/// Counters and sub-stage timings for one paralog collapse.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct ParalogStats {
+    pub families: usize,
+    pub walks: usize,
+    pub unreachable: usize,
+    pub conflicts: usize,
+    pub conflict_walks: usize,
+    pub conflicts_without_free_reference: usize,
+    pub conflict_genomes_max: usize,
+    pub parallel_conflict_genomes: usize,
+    pub conflict_walk_nodes: usize,
+    pub fallbacks: usize,
+    pub probe_joins: usize,
+    pub probe_aborts: usize,
+    pub probed_targets: usize,
+    pub merges: usize,
+    pub setup: Duration,
+    pub prepare: Duration,
+    pub grouping: Duration,
+    pub bfs: Duration,
+    pub assignment: Duration,
+    pub conflict: Duration,
+    pub fallback: Duration,
+    pub merge: Duration,
+}
+
+pub(crate) fn collapse_paralogs_with(
+    graph: &mut Graph<GeneNode, GeneEdge>,
+    centroid_context: &HashMap<String, Vec<(NodeIndex, usize)>>,
+    prepare: impl FnMut(&mut Graph<GeneNode, GeneEdge>, &[(NodeIndex, usize)]),
+) -> Result<()> {
+    let fingerprint = std::env::var_os("RUSTAROO_PARALOG_FINGERPRINT").is_some_and(|v| v != "0");
+    let stats = collapse_paralogs_nearest(graph, centroid_context, prepare)?;
+    if fingerprint {
+        log_graph_fingerprint(graph);
+    }
+    log::info!(
+        "Paralog assignment: {} families, {} graph walks, {} unreachable targets skipped, {} same-genome conflicts ({} target-side walks, {} without a free reference), {} context fallbacks",
+        stats.families,
+        stats.walks,
+        stats.unreachable,
+        stats.conflicts,
+        stats.conflict_walks,
+        stats.conflicts_without_free_reference,
+        stats.fallbacks,
+    );
+    log::info!(
+        "Paralog distances: {} walks finished by straggler reverse probes ({} targets), {} probe rounds abandoned; conflict walks visited {} nodes; {} genomes with conflicts or unreachable copies resolved in parallel, at most {} in one family",
+        stats.probe_joins,
+        stats.probed_targets,
+        stats.probe_aborts,
+        stats.conflict_walk_nodes,
+        stats.parallel_conflict_genomes,
+        stats.conflict_genomes_max,
+    );
+    log::info!(
+        "Paralog collapse timings: setup {:.3}s, prepare {:.3}s, grouping {:.3}s, multi-source walks {:.3}s, assignment {:.3}s (deferred genomes {:.3}s wall; thread time in context fallback {:.3}s), merges {:.3}s over {} clusters",
+        stats.setup.as_secs_f64(),
+        stats.prepare.as_secs_f64(),
+        stats.grouping.as_secs_f64(),
+        stats.bfs.as_secs_f64(),
+        stats.assignment.as_secs_f64(),
+        stats.conflict.as_secs_f64(),
+        stats.fallback.as_secs_f64(),
+        stats.merge.as_secs_f64(),
+        stats.merges,
+    );
+    Ok(())
+}
+
+/// Order-independent digest of nodes and edges, for parity checks.
+fn log_graph_fingerprint(graph: &Graph<GeneNode, GeneEdge>) {
+    use std::hash::{Hash, Hasher};
+    let mut nodes: Vec<_> = graph
+        .node_indices()
+        .map(|node| {
+            let n = &graph[node];
+            let mut ids: Vec<_> = n.seq_ids.iter().collect();
+            ids.sort_unstable();
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (node.index(), n.creation_order, &ids, &n.members, &n.centroid, n.size).hash(&mut hasher);
+            (&n.dna, &n.protein, &n.annotation, &n.description, n.paralog).hash(&mut hasher);
+            hasher.finish()
+        })
+        .collect();
+    nodes.sort_unstable();
+    let mut edges: Vec<_> = graph
+        .edge_references()
+        .map(|e| {
+            let (a, b) = (e.source().index(), e.target().index());
+            let w = e.weight();
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (a.min(b), a.max(b), w.size, &w.members, w.insertion_order).hash(&mut hasher);
+            hasher.finish()
+        })
+        .collect();
+    edges.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (&nodes, &edges).hash(&mut hasher);
+    log::info!(
+        "Paralog collapse graph fingerprint: {:016x} ({} nodes, {} edges)",
+        hasher.finish(),
+        graph.node_count(),
+        graph.edge_count()
+    );
+}
+
+/// Paralog assignment with one multi-source walk per family.
+///
+/// Each copy takes the reference cluster minimising (distance, cluster)
+/// among clusters its genome does not occupy yet, exactly as the legacy
+/// per-reference walks do. The multi-source walk yields the global minimum
+/// for every target; only when that cluster is already taken by the copy's
+/// own genome is a target-side walk needed, and it stops at the first layer
+/// holding a free reference. Distances never change within a family because
+/// merges happen only after every copy is assigned.
+pub(crate) fn collapse_paralogs_nearest(
+    graph: &mut Graph<GeneNode, GeneEdge>,
+    centroid_context: &HashMap<String, Vec<(NodeIndex, usize)>>,
+    mut prepare: impl FnMut(&mut Graph<GeneNode, GeneEdge>, &[(NodeIndex, usize)]),
+) -> Result<ParalogStats> {
+    let started = Instant::now();
+    let mut stats = ParalogStats::default();
+    let mut next_order = next_creation_order(graph);
+    let mut ordered_contexts: Vec<_> = centroid_context.iter().collect();
+    ordered_contexts.sort_by_cached_key(|(_, contexts)| {
+        contexts
+            .iter()
+            .map(|&(node, _)| logical_node_key(graph, node))
+            .min()
+    });
+    let mut scratch = BfsScratch::with_adjacency_cache();
+    let mut walker = BfsScratch::default();
+    let mut pool: Vec<BfsScratch> = Vec::new();
+    let mut targets = vec![usize::MAX; graph.node_bound()];
+    // Contexts refer to original copies only. Contraction preserves every
+    // external edge, so connectivity can only grow, even when slots are reused.
+    let mut components = UnionFind::<u32>::new(graph.node_bound());
+    for edge in graph.edge_references() {
+        components.union(edge.source().index() as u32, edge.target().index() as u32);
+    }
+    stats.setup += started.elapsed();
+    for (_, contexts) in ordered_contexts {
+        let clock = Instant::now();
+        prepare(graph, contexts);
+        stats.prepare += clock.elapsed();
+        let clock = Instant::now();
+        let mut contexts = contexts.clone();
+        contexts.sort_unstable_by_key(|&(node, member)| (logical_node_key(graph, node), member));
+        let mut member_paralogs = BTreeMap::<usize, Vec<NodeIndex>>::new();
+        for &(node, member) in &contexts {
+            member_paralogs.entry(member).or_default().push(node);
+        }
+        if member_paralogs.len() < 2 {
+            stats.grouping += clock.elapsed();
+            continue;
+        }
+        let Some((reference_member, references)) = paralog_reference(graph, &member_paralogs)
+        else {
+            stats.grouping += clock.elapsed();
+            continue;
+        };
+        stats.families += 1;
+        if graph.node_bound() > targets.len() {
+            targets.resize(graph.node_bound(), usize::MAX);
+        }
+        let ref_roots: Vec<u32> = references
+            .iter()
+            .map(|node| components.find_mut(node.index() as u32))
+            .collect();
+        let reference_roots: fxhash::HashSet<u32> = ref_roots.iter().copied().collect();
+        let mut reachable = Vec::new();
+        let mut target_roots = Vec::new();
+        // Context positions of each non-reference genome, in context order.
+        let mut genome_positions = BTreeMap::<usize, Vec<usize>>::new();
+        for (position, &(node, member)) in contexts.iter().enumerate() {
+            if member != reference_member {
+                genome_positions.entry(member).or_default().push(position);
+                let slot = &mut targets[node.index()];
+                if *slot == usize::MAX {
+                    *slot = target_roots.len();
+                    let root = components.find_mut(node.index() as u32);
+                    target_roots.push(root);
+                    if reference_roots.contains(&root) {
+                        reachable.push(node);
+                    }
+                }
+            }
+        }
+        stats.unreachable += target_roots.len() - reachable.len();
+        stats.grouping += clock.elapsed();
+
+        let clock = Instant::now();
+        let mut nearest: Vec<Option<(usize, usize)>> = vec![None; target_roots.len()];
+        scratch.ensure_adjacency(graph.node_bound());
+        {
+            let adjacency = scratch
+                .adjacency
+                .as_deref()
+                .expect("Target walk adjacency cache");
+            stats.walks += usize::from(!reachable.is_empty());
+            let walk = walk_targets(
+                graph,
+                references,
+                &targets,
+                &reachable,
+                adjacency,
+                &mut walker,
+                |slot, cluster, distance| {
+                    debug_assert!(nearest[slot].is_none());
+                    nearest[slot] = Some((distance, cluster));
+                },
+            );
+            stats.probe_joins += walk.joins;
+            stats.probe_aborts += walk.aborts;
+            stats.probed_targets += walk.probed;
+        }
+        stats.bfs += clock.elapsed();
+
+        // Genomes are independent: a copy may only avoid clusters taken by
+        // earlier copies of its own genome. Resolve each genome in context
+        // order until its first same-genome conflict or unreachable copy;
+        // those genomes then finish in parallel and assignments are
+        // committed in context order.
+        let clock = Instant::now();
+        let mut assigned = vec![usize::MAX; contexts.len()];
+        let reference_contexts: Vec<OnceLock<BTreeMap<&str, usize>>> =
+            references.iter().map(|_| OnceLock::new()).collect();
+        let mut jobs = Vec::new();
+        for (&member, positions) in &genome_positions {
+            let mut taken = Vec::new();
+            let mut conflict_at = None;
+            for (k, &position) in positions.iter().enumerate() {
+                let node = contexts[position].0;
+                let best = match nearest[targets[node.index()]] {
+                    Some((_, cluster)) if !taken.contains(&(cluster as u32)) => cluster,
+                    _ => {
+                        conflict_at = Some(k);
+                        break;
+                    }
+                };
+                assigned[position] = best;
+                taken.push(best as u32);
+            }
+            if let Some(k) = conflict_at {
+                jobs.push(ConflictJob {
+                    member,
+                    taken,
+                    positions: &positions[k..],
+                });
+            }
+        }
+        if !jobs.is_empty() {
+            let conflict_clock = Instant::now();
+            stats.conflict_genomes_max = stats.conflict_genomes_max.max(jobs.len());
+            let adjacency = scratch
+                .adjacency
+                .as_deref()
+                .expect("Target walk adjacency cache");
+            let shared = ConflictContext {
+                graph,
+                contexts: &contexts,
+                nearest: &nearest,
+                targets: &targets,
+                target_roots: &target_roots,
+                ref_roots: &ref_roots,
+                references,
+                reference_contexts: &reference_contexts,
+                adjacency,
+            };
+            let width = conflict_width(graph, jobs.len());
+            if pool.len() < width {
+                pool.resize_with(width, BfsScratch::default);
+            }
+            let outcomes: Vec<Result<ConflictOutcome>> = if width <= 1 {
+                jobs.iter()
+                    .map(|job| resolve_conflicts(&shared, job, &mut pool[0]))
+                    .collect()
+            } else {
+                stats.parallel_conflict_genomes += jobs.len();
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let finished: Vec<Vec<(usize, Result<ConflictOutcome>)>> = pool[..width]
+                    .par_iter_mut()
+                    .map(|worker| {
+                        let mut done = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(job) = jobs.get(i) else {
+                                break;
+                            };
+                            done.push((i, resolve_conflicts(&shared, job, worker)));
+                        }
+                        done
+                    })
+                    .collect();
+                let mut ordered: Vec<Option<Result<ConflictOutcome>>> =
+                    (0..jobs.len()).map(|_| None).collect();
+                for (i, outcome) in finished.into_iter().flatten() {
+                    ordered[i] = Some(outcome);
+                }
+                ordered
+                    .into_iter()
+                    .map(|outcome| outcome.expect("Every conflict job ran"))
+                    .collect()
+            };
+            for outcome in outcomes {
+                let outcome = outcome?;
+                for &(position, cluster) in &outcome.assigned {
+                    assigned[position] = cluster;
+                }
+                stats.conflicts += outcome.conflicts;
+                stats.conflict_walks += outcome.walks;
+                stats.conflicts_without_free_reference += outcome.without_free_reference;
+                stats.fallbacks += outcome.fallbacks;
+                stats.conflict_walk_nodes += outcome.visited;
+                stats.fallback += outcome.fallback_time;
+            }
+            stats.conflict += conflict_clock.elapsed();
+        }
+        let mut clusters: Vec<Vec<NodeIndex>> = references.iter().map(|&node| vec![node]).collect();
+        for (position, &(node, member)) in contexts.iter().enumerate() {
+            if member != reference_member {
+                clusters[assigned[position]].push(node);
+            }
+        }
+        for &(node, _) in &contexts {
+            targets[node.index()] = usize::MAX;
+        }
+        stats.assignment += clock.elapsed();
+
+        let clock = Instant::now();
+        for cluster in clusters {
+            if cluster.len() > 1 {
+                stats.merges += 1;
+                let merged = merge_node_in_creation_order(graph, &cluster, &mut next_order, true)?;
+                scratch.invalidate_merge(graph, merged);
+                for node in &cluster[1..] {
+                    components.union(cluster[0].index() as u32, node.index() as u32);
+                }
+            }
+        }
+        stats.merge += clock.elapsed();
+    }
+    Ok(stats)
+}
+
+fn no_paralog_context(member: usize) -> anyhow::Error {
+    anyhow::anyhow!("No non-conflicting paralog context for genome {}", member)
+}
+
+/// Context-similarity choice among free clusters for an unreachable copy.
+fn fallback_cluster<'a>(
+    graph: &'a Graph<GeneNode, GeneEdge>,
+    node: NodeIndex,
+    references: &[NodeIndex],
+    taken: &[u32],
+    scratch: &mut BfsScratch,
+    reference_contexts: &[OnceLock<BTreeMap<&'a str, usize>>],
+) -> Option<usize> {
+    let context = weighted_context(graph, node, scratch);
+    let mut best = None;
+    let mut best_score = f64::NEG_INFINITY;
+    for (cluster, cached) in reference_contexts.iter().enumerate() {
+        if taken.contains(&(cluster as u32)) {
+            continue;
+        }
+        let reference = cached.get_or_init(|| weighted_context(graph, references[cluster], scratch));
+        let score: f64 = context
+            .iter()
+            .filter_map(|(centroid, &depth)| {
+                reference.get(centroid).map(|&reference_depth| {
+                    1.0 / (1.0 + depth.abs_diff(reference_depth) as f64)
+                })
+            })
+            .sum();
+        if score > best_score {
+            best_score = score;
+            best = Some(cluster);
+        }
+    }
+    best
+}
+
+struct ConflictJob<'a> {
+    member: usize,
+    taken: Vec<u32>,
+    positions: &'a [usize],
+}
+
+struct ConflictContext<'a> {
+    graph: &'a Graph<GeneNode, GeneEdge>,
+    contexts: &'a [(NodeIndex, usize)],
+    nearest: &'a [Option<(usize, usize)>],
+    targets: &'a [usize],
+    target_roots: &'a [u32],
+    ref_roots: &'a [u32],
+    references: &'a [NodeIndex],
+    reference_contexts: &'a [OnceLock<BTreeMap<&'a str, usize>>],
+    adjacency: &'a [OnceLock<Box<[NodeIndex]>>],
+}
+
+#[derive(Default)]
+struct ConflictOutcome {
+    assigned: Vec<(usize, usize)>,
+    conflicts: usize,
+    walks: usize,
+    without_free_reference: usize,
+    fallbacks: usize,
+    fallback_time: Duration,
+    visited: usize,
+}
+
+fn conflict_width(graph: &Graph<GeneNode, GeneEdge>, jobs: usize) -> usize {
+    // Each worker holds two marks and an owner per node slot.
+    let bytes = graph.node_bound() * (3 * size_of::<u32>() + 2 * size_of::<NodeIndex>());
+    if jobs < 2 {
+        return 1;
+    }
+    rayon::current_num_threads()
+        .min(jobs)
+        .min(1 + (1024 * 1024 * 1024) / bytes.max(1))
+        .max(1)
+}
+
+/// Finish one genome's copies from its first same-genome conflict.
+fn resolve_conflicts<'a>(
+    shared: &ConflictContext<'a>,
+    job: &ConflictJob<'_>,
+    scratch: &mut BfsScratch,
+) -> Result<ConflictOutcome> {
+    let mut outcome = ConflictOutcome::default();
+    let mut taken = job.taken.clone();
+    for &position in job.positions {
+        let node = shared.contexts[position].0;
+        let slot = shared.targets[node.index()];
+        let mut best = match shared.nearest[slot] {
+            None => None,
+            Some((_, cluster)) if !taken.contains(&(cluster as u32)) => Some(cluster),
+            Some(_) => {
+                outcome.conflicts += 1;
+                let root = shared.target_roots[slot];
+                let free = shared
+                    .ref_roots
+                    .iter()
+                    .enumerate()
+                    .any(|(cluster, &r)| r == root && !taken.contains(&(cluster as u32)));
+                if free {
+                    outcome.walks += 1;
+                    let (best, visited) = nearest_free_reference(
+                        shared.graph,
+                        node,
+                        shared.references,
+                        &taken,
+                        shared.adjacency,
+                        scratch,
+                    );
+                    outcome.visited += visited;
+                    best
+                } else {
+                    outcome.without_free_reference += 1;
+                    None
+                }
+            }
+        };
+        if best.is_none() {
+            let clock = Instant::now();
+            outcome.fallbacks += 1;
+            best = fallback_cluster(
+                shared.graph,
+                node,
+                shared.references,
+                &taken,
+                scratch,
+                shared.reference_contexts,
+            );
+            outcome.fallback_time += clock.elapsed();
+        }
+        let best = best.ok_or_else(|| no_paralog_context(job.member))?;
+        outcome.assigned.push((position, best));
+        taken.push(best as u32);
+    }
+    Ok(outcome)
+}
+
+/// Bidirectional search from target to the free references: the smallest
+/// free cluster among those nearest to target, and the nodes visited.
+///
+/// Both balls grow by whole layers, always on the narrower side; the free
+/// references seed one multi-source walk in cluster order so every node is
+/// owned by its smallest nearest free cluster. Until the balls touch they
+/// are disjoint, so every contact made by the first touching layer lies on
+/// a shortest path, and every shortest path crosses that layer at a contact
+/// owned by at most its own cluster: the minimum contact owner is exact.
+fn nearest_free_reference(
+    graph: &Graph<GeneNode, GeneEdge>,
+    target: NodeIndex,
+    references: &[NodeIndex],
+    taken: &[u32],
+    adjacency: &[OnceLock<Box<[NodeIndex]>>],
+    scratch: &mut BfsScratch,
+) -> (Option<usize>, usize) {
+    let bound = graph.node_bound();
+    scratch.start_walk(bound);
+    let mark = scratch.generation;
+    if scratch.aux_generation.len() < bound {
+        scratch.aux_generation.resize(bound, 0);
+    }
+    if scratch.owner.len() < bound {
+        scratch.owner.resize(bound, 0);
+    }
+    if mark == 1 {
+        // Generations rolled over (or this is the first walk).
+        scratch.aux_generation.fill(0);
+    }
+    scratch.frontier.clear();
+    for (cluster, &node) in references.iter().enumerate() {
+        if taken.contains(&(cluster as u32)) || scratch.aux_generation[node.index()] == mark {
+            continue;
+        }
+        scratch.aux_generation[node.index()] = mark;
+        scratch.owner[node.index()] = cluster as u32;
+        scratch.frontier.push(node);
+    }
+    if scratch.aux_generation[target.index()] == mark {
+        return (Some(scratch.owner[target.index()] as usize), 1);
+    }
+    scratch.reached.clear();
+    scratch.reached.push(target);
+    scratch.visited_generation[target.index()] = mark;
+    let (mut back_start, mut front_start) = (0, 0);
+    loop {
+        let back_width = scratch.reached.len() - back_start;
+        let front_width = scratch.frontier.len() - front_start;
+        if back_width == 0 || front_width == 0 {
+            return (None, scratch.reached.len() + scratch.frontier.len());
+        }
+        let mut best: Option<u32> = None;
+        if back_width <= front_width {
+            let end = scratch.reached.len();
+            for i in back_start..end {
+                let node = scratch.reached[i];
+                for &child in cached_neighbors(graph, node, adjacency, &mut scratch.edge_order) {
+                    let seen = &mut scratch.visited_generation[child.index()];
+                    if *seen == mark {
+                        continue;
+                    }
+                    *seen = mark;
+                    if scratch.aux_generation[child.index()] == mark {
+                        let owner = scratch.owner[child.index()];
+                        best = Some(best.map_or(owner, |b| b.min(owner)));
+                    } else {
+                        scratch.reached.push(child);
+                    }
+                }
+            }
+            back_start = end;
+        } else {
+            let end = scratch.frontier.len();
+            for i in front_start..end {
+                let node = scratch.frontier[i];
+                let cluster = scratch.owner[node.index()];
+                for &child in cached_neighbors(graph, node, adjacency, &mut scratch.edge_order) {
+                    let seen = &mut scratch.aux_generation[child.index()];
+                    if *seen == mark {
+                        continue;
+                    }
+                    *seen = mark;
+                    scratch.owner[child.index()] = cluster;
+                    if scratch.visited_generation[child.index()] == mark {
+                        best = Some(best.map_or(cluster, |b| b.min(cluster)));
+                    } else {
+                        scratch.frontier.push(child);
+                    }
+                }
+            }
+            front_start = end;
+        }
+        if let Some(cluster) = best {
+            return (
+                Some(cluster as usize),
+                scratch.reached.len() + scratch.frontier.len(),
+            );
+        }
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+struct TargetWalk {
+    joins: usize,
+    aborts: usize,
+    probed: usize,
+}
+
+/// Straggler probing starts once this few targets remain unhit.
+const STRAGGLER_LIMIT: usize = 64;
+
+/// Multi-source BFS from sources in cluster order, reporting for each
+/// reachable target its distance and the smallest nearest cluster.
+///
+/// Layers stay sorted by owning cluster, so every node is owned by the
+/// smallest cluster at its distance. Once a few targets remain and the
+/// frontier is broad, the remaining stragglers are walked backwards to the
+/// visited ball; a straggler's nearest cluster is the minimum owner among
+/// the ball nodes touched on the first reverse layer that touches the ball.
+fn walk_targets(
+    graph: &Graph<GeneNode, GeneEdge>,
+    sources: &[NodeIndex],
+    targets: &[usize],
+    reachable: &[NodeIndex],
+    adjacency: &[OnceLock<Box<[NodeIndex]>>],
+    scratch: &mut BfsScratch,
+    mut found: impl FnMut(usize, usize, usize),
+) -> TargetWalk {
+    let mut stats = TargetWalk::default();
+    let mut remaining = reachable.len();
+    if remaining == 0 {
+        return stats;
+    }
+    let bound = graph.node_bound();
+    scratch.start_walk(bound);
+    if scratch.owner.len() < bound {
+        scratch.owner.resize(bound, 0);
+    }
+    let forward = scratch.generation;
+    scratch.reached.clear();
+    for (cluster, &node) in sources.iter().enumerate() {
+        if scratch.visited_generation[node.index()] == forward {
+            continue;
+        }
+        scratch.visited_generation[node.index()] = forward;
+        scratch.owner[node.index()] = cluster as u32;
+        scratch.reached.push(node);
+        let slot = targets[node.index()];
+        if slot != usize::MAX {
+            found(slot, cluster, 0);
+            remaining -= 1;
+            if remaining == 0 {
+                return stats;
+            }
+        }
+    }
+    let mut stragglers: Option<Vec<NodeIndex>> = None;
+    let mut tentative = Vec::new();
+    let mut start = 0;
+    let mut depth = 0;
+    while remaining > 0 && start < scratch.reached.len() {
+        let end = scratch.reached.len();
+        let width = end - start;
+        // The visited ball is complete through depth. Bound all reverse
+        // probes together by the cost of a broad layer; on exhaustion
+        // discard tentative hits and resume the forward walk.
+        if remaining <= STRAGGLER_LIMIT && width >= remaining.max(8) * 4 {
+            let pending = stragglers.get_or_insert_with(Vec::new);
+            if pending.is_empty() {
+                pending.extend(reachable.iter().copied());
+            }
+            pending.retain(|t| scratch.visited_generation[t.index()] != forward);
+            let mut budget = 4 * width;
+            tentative.clear();
+            let mut complete = true;
+            for &target in pending.iter() {
+                let hit = probe_to_ball(graph, target, forward, adjacency, scratch, &mut budget);
+                scratch.reached.truncate(end);
+                match hit {
+                    Some((extra, cluster)) => {
+                        tentative.push((targets[target.index()], cluster, depth + extra))
+                    }
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete {
+                stats.joins += 1;
+                stats.probed += tentative.len();
+                for &(slot, cluster, distance) in &tentative {
+                    found(slot, cluster, distance);
+                }
+                return stats;
+            }
+            stats.aborts += 1;
+        }
+        depth += 1;
+        for i in start..end {
+            let node = scratch.reached[i];
+            let cluster = scratch.owner[node.index()];
+            for &child in cached_neighbors(graph, node, adjacency, &mut scratch.edge_order) {
+                let mark = &mut scratch.visited_generation[child.index()];
+                if *mark == forward {
+                    continue;
+                }
+                *mark = forward;
+                scratch.owner[child.index()] = cluster;
+                let slot = targets[child.index()];
+                if slot != usize::MAX {
+                    found(slot, cluster as usize, depth);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return stats;
+                    }
+                }
+                scratch.reached.push(child);
+            }
+        }
+        start = end;
+    }
+    stats
+}
+
+/// Reverse walk from target to the forward ball: (extra distance, cluster).
+fn probe_to_ball(
+    graph: &Graph<GeneNode, GeneEdge>,
+    target: NodeIndex,
+    forward: u32,
+    adjacency: &[OnceLock<Box<[NodeIndex]>>],
+    scratch: &mut BfsScratch,
+    budget: &mut usize,
+) -> Option<(usize, usize)> {
+    // Preserve all forward marks. If generations run out, finish forward;
+    // start_walk clears the marks on rollover before the next search.
+    scratch.generation = scratch.generation.checked_add(1)?;
+    let probe = scratch.generation;
+    let mut start = scratch.reached.len();
+    scratch.reached.push(target);
+    scratch.visited_generation[target.index()] = probe;
+    let mut distance = 0;
+    while start < scratch.reached.len() {
+        let end = scratch.reached.len();
+        distance += 1;
+        // Every contact on this layer lies on the ball's last layer; scan
+        // the whole layer so equal distances resolve to the smallest owner.
+        let mut best: Option<u32> = None;
+        for i in start..end {
+            let node = scratch.reached[i];
+            for &child in cached_neighbors(graph, node, adjacency, &mut scratch.edge_order) {
+                *budget = budget.checked_sub(1)?;
+                let mark = &mut scratch.visited_generation[child.index()];
+                if *mark == forward {
+                    let owner = scratch.owner[child.index()];
+                    best = Some(best.map_or(owner, |b| b.min(owner)));
+                } else if *mark != probe {
+                    *mark = probe;
+                    if best.is_none() {
+                        scratch.reached.push(child);
+                    }
+                }
+            }
+        }
+        if let Some(cluster) = best {
+            return Some((distance, cluster as usize));
+        }
+        start = end;
+    }
+    None
+}
+
 fn paralog_reference<'a>(
     graph: &Graph<GeneNode, GeneEdge>,
     paralogs: &'a BTreeMap<usize, Vec<NodeIndex>>,
@@ -1192,6 +2169,7 @@ fn paralog_reference<'a>(
         .map(|(&member, occurrences)| (member, occurrences.as_slice()))
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct DistanceWorker {
     scratch: BfsScratch,
@@ -1199,6 +2177,7 @@ struct DistanceWorker {
     joined: usize,
 }
 
+#[cfg(test)]
 fn distance_width(graph: &Graph<GeneNode, GeneEdge>, targets: usize) -> usize {
     // Both directions share one node-only queue. Charge for retained capacity
     // even after graph contractions; adjacency is shared by all workers.
@@ -1207,6 +2186,7 @@ fn distance_width(graph: &Graph<GeneNode, GeneEdge>, targets: usize) -> usize {
     rayon::current_num_threads().min(1 + (1024 * 1024 * 1024) / bytes.max(1))
 }
 
+#[cfg(test)]
 impl DistanceWorker {
     fn walk(
         &mut self,
@@ -1280,6 +2260,7 @@ impl DistanceWorker {
     }
 }
 
+#[cfg(test)]
 fn distance_to_ball(
     graph: &Graph<GeneNode, GeneEdge>,
     target: NodeIndex,
@@ -1317,7 +2298,8 @@ fn distance_to_ball(
     None
 }
 
-fn walk_targets(
+#[cfg(test)]
+fn walk_targets_legacy(
     graph: &Graph<GeneNode, GeneEdge>,
     sources: &[NodeIndex],
     targets: &[usize],
@@ -1476,7 +2458,7 @@ mod tests {
         };
         let members: Vec<Box<[(usize, usize)]>> =
             vec![Box::new([(7, 0), (7, 2)]), Box::new([(7, 1)])];
-        let mut counts = fxhash::HashMap::default();
+        let mut counts = EdgeMemberCounts::default();
         assert!(split_gene_merge_allowed(
             &graph,
             &index,
@@ -1721,11 +2703,16 @@ mod tests {
                     targets[node.index()] = i;
                 }
                 let mut hits = vec![None; selected.len()];
+                let reachable: Vec<_> = selected
+                    .iter()
+                    .copied()
+                    .filter(|n| full.iter().any(|d| d.contains_key(n)))
+                    .collect();
                 walk_targets(
                     &graph,
                     &sources,
                     &targets,
-                    selected.len(),
+                    &reachable,
                     &adjacency,
                     &mut scratch,
                     |slot, r, d| {
@@ -1869,6 +2856,292 @@ mod tests {
             merged[&8],
             HashSet::from(["1".into(), "3".into(), "4".into()])
         );
+        Ok(())
+    }
+
+
+    fn lcg(state: &mut u64) -> usize {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*state >> 33) as usize
+    }
+
+    #[test]
+    fn probed_target_walk_matches_brute_force_distances_and_ties() {
+        let mut probes = 0;
+        for seed in 0..400u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut graph = Graph::default();
+            let n = 60 + lcg(&mut rng) % 400;
+            let nodes: Vec<_> = (0..n)
+                .map(|_| graph.add_node(GeneNode::default()))
+                .collect();
+            // Hubs give broad frontiers, chains give distant stragglers,
+            // grids give many equal-length paths.
+            let hubs = 1 + lcg(&mut rng) % 4;
+            for h in 0..hubs {
+                for _ in 0..(20 + lcg(&mut rng) % 80) {
+                    let v = lcg(&mut rng) % n;
+                    if v != h {
+                        graph.add_edge(nodes[h], nodes[v], GeneEdge::default());
+                    }
+                }
+            }
+            for _ in 0..(lcg(&mut rng) % n) {
+                let (u, v) = (lcg(&mut rng) % n, lcg(&mut rng) % n);
+                if u != v {
+                    graph.add_edge(nodes[u], nodes[v], GeneEdge::default());
+                }
+            }
+            let chain = (lcg(&mut rng) % 20).min(n / 3);
+            for i in (n - chain)..n.saturating_sub(1) {
+                graph.add_edge(nodes[i], nodes[i + 1], GeneEdge::default());
+            }
+            if chain > 0 {
+                let attach = lcg(&mut rng) % (n - chain);
+                graph.add_edge(nodes[attach], nodes[n - chain], GeneEdge::default());
+            }
+            let sources: Vec<_> = (0..(1 + lcg(&mut rng) % 6))
+                .map(|_| nodes[lcg(&mut rng) % n])
+                .collect();
+            let full: Vec<_> = sources
+                .iter()
+                .map(|&s| petgraph::algo::dijkstra(&graph, s, None, |_| 1usize))
+                .collect();
+            let mut selected: Vec<_> = (0..(1 + lcg(&mut rng) % 70))
+                .map(|_| nodes[lcg(&mut rng) % n])
+                .collect();
+            selected.sort_unstable();
+            selected.dedup();
+            let mut targets = vec![usize::MAX; graph.node_bound()];
+            for (i, node) in selected.iter().enumerate() {
+                targets[node.index()] = i;
+            }
+            let reachable: Vec<_> = selected
+                .iter()
+                .copied()
+                .filter(|n| full.iter().any(|d| d.contains_key(n)))
+                .collect();
+            let adjacency: Vec<_> = (0..graph.node_bound()).map(|_| OnceLock::new()).collect();
+            let mut scratch = BfsScratch::default();
+            if seed % 7 == 3 {
+                scratch.generation = u32::MAX - 3;
+            }
+            let mut hits = vec![None; selected.len()];
+            let walk = walk_targets(
+                &graph,
+                &sources,
+                &targets,
+                &reachable,
+                &adjacency,
+                &mut scratch,
+                |slot, r, d| assert_eq!(hits[slot].replace((d, r)), None),
+            );
+            probes += walk.joins;
+            for (i, node) in selected.iter().enumerate() {
+                let expected = full
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(r, ds)| ds.get(node).map(|&d| (d, r)))
+                    .min();
+                assert_eq!(hits[i], expected, "seed {seed} target {i}");
+            }
+        }
+        assert!(probes > 20, "only {probes} walks finished by probes");
+    }
+
+    fn random_paralog_graph(
+        seed: u64,
+    ) -> (
+        Graph<GeneNode, GeneEdge>,
+        HashMap<String, Vec<(NodeIndex, usize)>>,
+    ) {
+        let mut rng = seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1;
+        let mut graph = Graph::default();
+        let mut contexts: HashMap<String, Vec<(NodeIndex, usize)>> = HashMap::new();
+        let genomes = 3 + lcg(&mut rng) % 12;
+        let families = 2 + lcg(&mut rng) % 6;
+        let mut order = 0;
+        let mut all = Vec::new();
+        for f in 0..families {
+            let name = format!("fam{f}");
+            for g in 0..genomes {
+                if lcg(&mut rng) % 4 == 0 {
+                    continue;
+                }
+                let copies = match lcg(&mut rng) % 10 {
+                    0..=4 => 1,
+                    5..=7 => 2,
+                    8 => 3,
+                    _ => 4,
+                };
+                for _ in 0..copies {
+                    let node = graph.add_node(GeneNode {
+                        size: 1,
+                        creation_order: order,
+                        members: BTreeSet::from([g]),
+                        seq_ids: HashSet::from([format!("{g}_{order}")]),
+                        centroid: vec![name.clone()],
+                        dna: vec!["AAA".into()],
+                        protein: vec!["K".into()],
+                        ..Default::default()
+                    });
+                    order += 1;
+                    contexts.entry(name.clone()).or_default().push((node, g));
+                    all.push((node, g));
+                }
+            }
+        }
+        // Single-copy filler genes carry context and long paths.
+        for i in 0..(20 + lcg(&mut rng) % 200) {
+            let g = lcg(&mut rng) % genomes;
+            let node = graph.add_node(GeneNode {
+                size: 1,
+                creation_order: order,
+                members: BTreeSet::from([g]),
+                seq_ids: HashSet::from([format!("{g}_{order}")]),
+                centroid: vec![format!("filler{}", i % 17)],
+                dna: vec!["AAA".into()],
+                protein: vec!["K".into()],
+                ..Default::default()
+            });
+            order += 1;
+            all.push((node, g));
+        }
+        let n = all.len();
+        // Contigs: consecutive genes of a genome, with breaks that leave
+        // disconnected pieces for the context fallback.
+        let mut by_genome: BTreeMap<usize, Vec<NodeIndex>> = BTreeMap::new();
+        for &(node, g) in &all {
+            by_genome.entry(g).or_default().push(node);
+        }
+        for nodes in by_genome.values_mut() {
+            for i in (1..nodes.len()).rev() {
+                let j = lcg(&mut rng) % (i + 1);
+                nodes.swap(i, j);
+            }
+            for w in nodes.windows(2) {
+                if lcg(&mut rng) % 6 != 0 {
+                    graph.add_edge(w[0], w[1], GeneEdge::default());
+                }
+            }
+        }
+        let hubs = lcg(&mut rng) % 3;
+        for _ in 0..hubs {
+            let hub = all[lcg(&mut rng) % n].0;
+            for _ in 0..(10 + lcg(&mut rng) % 60) {
+                let v = all[lcg(&mut rng) % n].0;
+                if v != hub {
+                    graph.add_edge(hub, v, GeneEdge::default());
+                }
+            }
+        }
+        for _ in 0..(lcg(&mut rng) % (n / 4 + 1)) {
+            let (u, v) = (all[lcg(&mut rng) % n].0, all[lcg(&mut rng) % n].0);
+            if u != v {
+                graph.add_edge(u, v, GeneEdge::default());
+            }
+        }
+        (graph, contexts)
+    }
+
+    fn graph_fingerprint(
+        graph: &Graph<GeneNode, GeneEdge>,
+    ) -> (
+        Vec<(usize, Vec<String>, BTreeSet<usize>, Vec<String>)>,
+        Vec<(usize, usize)>,
+    ) {
+        let mut nodes: Vec<_> = graph
+            .node_weights()
+            .map(|n| {
+                let mut ids: Vec<_> = n.seq_ids.iter().cloned().collect();
+                ids.sort();
+                (n.creation_order, ids, n.members.clone(), n.centroid.clone())
+            })
+            .collect();
+        nodes.sort();
+        let mut edges: Vec<_> = graph
+            .edge_references()
+            .map(|e| {
+                let (a, b) = (
+                    graph[e.source()].creation_order,
+                    graph[e.target()].creation_order,
+                );
+                (a.min(b), a.max(b))
+            })
+            .collect();
+        edges.sort_unstable();
+        (nodes, edges)
+    }
+
+    #[test]
+    fn nearest_paralog_assignment_matches_legacy_per_reference_walks() -> Result<()> {
+        let mut total = ParalogStats::default();
+        for seed in 0..600u64 {
+            let (graph, contexts) = random_paralog_graph(seed);
+            let mut legacy = graph.clone();
+            collapse_paralogs_legacy(&mut legacy, &contexts, |_, _| {})?;
+            let mut fast = graph.clone();
+            let stats = collapse_paralogs_nearest(&mut fast, &contexts, |_, _| {})?;
+            assert_eq!(
+                graph_fingerprint(&fast),
+                graph_fingerprint(&legacy),
+                "seed {seed}"
+            );
+            total.conflicts += stats.conflicts;
+            total.conflict_walks += stats.conflict_walks;
+            total.conflicts_without_free_reference += stats.conflicts_without_free_reference;
+            total.fallbacks += stats.fallbacks;
+            total.merges += stats.merges;
+        }
+        // The random cohort must exercise every branch.
+        assert!(total.conflict_walks > 100, "{total:?}");
+        assert!(total.conflicts_without_free_reference > 5, "{total:?}");
+        assert!(total.fallbacks > 50, "{total:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn conflict_walk_breaks_equal_distance_ties_by_cluster() -> Result<()> {
+        // Reference genome 0 has copies r0, r1, r2; genome 1 has three copies
+        // equidistant from several references, cascading through conflicts.
+        let mut graph = Graph::default();
+        let mut add = |order: usize, member, centroid: &str| {
+            graph.add_node(GeneNode {
+                size: 1,
+                creation_order: order,
+                members: BTreeSet::from([member]),
+                seq_ids: HashSet::from([order.to_string()]),
+                centroid: vec![centroid.into()],
+                dna: vec!["AAA".into()],
+                protein: vec!["K".into()],
+                ..Default::default()
+            })
+        };
+        let r: Vec<_> = (0..3).map(|i| add(i, 0, "p")).collect();
+        let t: Vec<_> = (3..6).map(|i| add(i, 1, "p")).collect();
+        let hub = add(6, 1, "hub");
+        for &x in r.iter().chain(&t) {
+            graph.add_edge(x, hub, GeneEdge::default());
+        }
+        let mut contexts = vec![(t[2], 1), (r[2], 0), (t[0], 1), (r[0], 0), (t[1], 1), (r[1], 0)];
+        contexts.reverse();
+        let contexts = HashMap::from([("p".to_string(), contexts)]);
+        let mut legacy = graph.clone();
+        collapse_paralogs_legacy(&mut legacy, &contexts, |_, _| {})?;
+        let mut fast = graph.clone();
+        let stats = collapse_paralogs_nearest(&mut fast, &contexts, |_, _| {})?;
+        assert_eq!(stats.conflict_walks, 2);
+        assert_eq!(graph_fingerprint(&fast), graph_fingerprint(&legacy));
+        let merged: BTreeMap<_, _> = fast
+            .node_weights()
+            .filter(|n| n.creation_order > 6)
+            .map(|n| (n.creation_order, n.seq_ids.clone()))
+            .collect();
+        assert_eq!(merged[&7], HashSet::from(["0".into(), "3".into()]));
+        assert_eq!(merged[&8], HashSet::from(["1".into(), "4".into()]));
+        assert_eq!(merged[&9], HashSet::from(["2".into(), "5".into()]));
         Ok(())
     }
 

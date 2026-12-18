@@ -374,11 +374,18 @@ fn run_rustaroo_pipeline(
     // Combine all protein sequences for clustering (DNA FASTA is only needed
     // starting at Step 5, so its concatenation runs alongside cd-hit below).
     let combined_prot = outdir_path.join("combined_protein_CDS.fasta");
-    let mut combined_file = std::fs::File::create(&combined_prot)?;
+    let mut combined_file = std::io::BufWriter::with_capacity(1024 * 1024, std::fs::File::create(&combined_prot)?);
+    let mut copy_buf = vec![0u8; 256 * 1024];
     for i in 0..all_genes.len() {
         let prot_file = outdir_path.join(format!("input_{}.prot.fa", i));
-        std::io::copy(&mut std::fs::File::open(prot_file)?, &mut combined_file)?;
+        let mut src = std::fs::File::open(prot_file)?;
+        loop {
+            let n = std::io::Read::read(&mut src, &mut copy_buf)?;
+            if n == 0 { break; }
+            combined_file.write_all(&copy_buf[..n])?;
+        }
     }
+    combined_file.flush()?;
     drop(combined_file);
 
     let combined_dna = outdir_path.join("combined_DNA_CDS.fasta");
@@ -513,6 +520,34 @@ fn run_rustaroo_pipeline(
         "Family cleaning completed in {:.3}s",
         family_started.elapsed().as_secs_f64()
     );
+
+    // Compact StableGraph dead slots (90%+ of initial nodes were merged/removed)
+    // while preserving exact relative node and edge order and insertion_order.
+    if petgraph::visit::NodeIndexable::node_bound(&graph) > graph.node_count().saturating_mul(2) {
+        let mut old_to_new = vec![petgraph::graph::NodeIndex::end(); petgraph::visit::NodeIndexable::node_bound(&graph)];
+        let edge_ids: Vec<_> = graph.edge_indices().collect();
+        let mut edges = Vec::with_capacity(edge_ids.len());
+        for e in edge_ids {
+            if let Some((a, b)) = graph.edge_endpoints(e) {
+                if let Some(w) = graph.remove_edge(e) {
+                    edges.push((a, b, w));
+                }
+            }
+        }
+        let node_ids: Vec<_> = graph.node_indices().collect();
+        let mut compact = network::Graph::with_capacity(node_ids.len(), edges.len());
+        for old in node_ids {
+            if let Some(w) = graph.remove_node(old) {
+                old_to_new[old.index()] = compact.add_node(w);
+            }
+        }
+        drop(graph);
+        for (a, b, w) in edges {
+            compact.add_edge(old_to_new[a.index()], old_to_new[b.index()], w);
+        }
+        graph = compact;
+        release_freed_memory();
+    }
 
     log::info!(
         "Cleaned network: {} nodes, {} edges",
@@ -723,42 +758,165 @@ fn prepare_alongside_clustering(
     data_file: &Path,
     genome_count: usize,
 ) -> Result<EarlyData> {
-    let mut combined_dna_file = std::fs::File::create(combined_dna)?;
-    for i in 0..genome_count {
-        let dna_file = outdir_path.join(format!("input_{}.dna.fa", i));
-        std::io::copy(&mut std::fs::File::open(dna_file)?, &mut combined_dna_file)?;
-    }
-    drop(combined_dna_file);
-
-    let mut data_csv = std::io::BufWriter::new(std::fs::File::create(data_file)?);
-    writeln!(
-        data_csv,
-        "gff_file,scaffold_name,clustering_id,annotation_id,prot_sequence,dna_sequence,gene_name,description"
-    )?;
     let csv_path = data_file.to_string_lossy();
-    let mut annotation_ids = Ok((find_missing::AnnotationIds::default(), 1));
-    for i in 0..genome_count {
-        let csv_file = outdir_path.join(format!("input_{}.csv", i));
-        if csv_file.exists() {
-            let content = std::fs::read_to_string(&csv_file)?;
-            write_csv_body(&mut data_csv, &content)?;
-            annotation_ids = annotation_ids.and_then(|(mut ids, mut lines)| {
-                for line in content.lines().skip(1) {
-                    lines += 1;
-                    // LineReader strips a final CR before the emitted newline.
-                    let line = line.strip_suffix('\r').unwrap_or(line);
-                    ids.insert_csv_line(&csv_path, lines, line)?;
+    let (dna_res, csv_res, ann_res) = std::thread::scope(|scope| {
+        let dna_handle = scope.spawn(|| -> Result<()> {
+            let mut combined_dna_file = std::io::BufWriter::with_capacity(1024 * 1024, std::fs::File::create(combined_dna)?);
+            let mut copy_buf = vec![0u8; 256 * 1024];
+            for i in 0..genome_count {
+                let dna_file = outdir_path.join(format!("input_{}.dna.fa", i));
+                let mut src = std::fs::File::open(dna_file)?;
+                loop {
+                    let n = std::io::Read::read(&mut src, &mut copy_buf)?;
+                    if n == 0 { break; }
+                    combined_dna_file.write_all(&copy_buf[..n])?;
                 }
-                Ok((ids, lines))
-            });
+            }
+            combined_dna_file.flush()?;
+            Ok(())
+        });
+
+        let csv_handle = scope.spawn(|| -> Result<u64> {
+            let mut data_csv =
+                std::io::BufWriter::with_capacity(1024 * 1024, std::fs::File::create(data_file)?);
+            writeln!(
+                data_csv,
+                "gff_file,scaffold_name,clustering_id,annotation_id,prot_sequence,dna_sequence,gene_name,description"
+            )?;
+            let mut buf = Vec::new();
+            for i in 0..genome_count {
+                let csv_file = outdir_path.join(format!("input_{}.csv", i));
+                if let Ok(mut f) = std::fs::File::open(&csv_file) {
+                    buf.clear();
+                    std::io::Read::read_to_end(&mut f, &mut buf)?;
+                    if memchr::memchr(b'\r', &buf).is_some() {
+                        let content = std::str::from_utf8(&buf)?;
+                        write_csv_body(&mut data_csv, content)?;
+                    } else if let Some(header_end) = memchr::memchr(b'\n', &buf) {
+                        let body = &buf[header_end + 1..];
+                        data_csv.write_all(body)?;
+                        if !body.is_empty() && *body.last().unwrap() != b'\n' {
+                            data_csv.write_all(b"\n")?;
+                        }
+                    }
+                }
+            }
+            data_csv.flush()?;
+            Ok(data_csv
+                .into_inner()
+                .map_err(|error| error.into_error())?
+                .metadata()?
+                .len())
+        });
+
+        let per_file: Vec<
+            Result<(
+                usize,
+                Option<find_missing::AnnotationIds>,
+                Option<(usize, String)>,
+            )>,
+        > = (0..genome_count)
+            .into_par_iter()
+            .map(|i| {
+                let csv_file = outdir_path.join(format!("input_{}.csv", i));
+                let Ok(bytes) = std::fs::read(&csv_file) else {
+                    return Ok((0, None, None));
+                };
+                let Some(header_end) = memchr::memchr(b'\n', &bytes) else {
+                    return Ok((0, None, None));
+                };
+                let body = &bytes[header_end + 1..];
+                let mut ids = find_missing::AnnotationIds::default();
+                let mut local_line = 0usize;
+                let mut pos = 0usize;
+                while pos < body.len() {
+                    let nl = memchr::memchr(b'\n', &body[pos..]).map_or(body.len(), |r| pos + r);
+                    let mut row = &body[pos..nl];
+                    if row.last() == Some(&b'\r') {
+                        row = &row[..row.len() - 1];
+                    }
+                    local_line += 1;
+                    let mut iter = memchr::memchr_iter(b',', row);
+                    let c1 = iter.next();
+                    let c2 = iter.next();
+                    let c3 = iter.next();
+                    let c4 = iter.next();
+                    let id_bytes = c2.map(|s| &row[s + 1..c3.unwrap_or(row.len())]);
+                    let ann_bytes = c3.map(|s| &row[s + 1..c4.unwrap_or(row.len())]);
+                    match (c1, id_bytes, ann_bytes) {
+                        (Some(_), Some(id_b), Some(ann_b))
+                            if !id_b.is_empty() && !ann_b.is_empty() =>
+                        {
+                            let id = std::str::from_utf8(id_b)?;
+                            let ann = std::str::from_utf8(ann_b)?;
+                            ids.insert(id, ann);
+                        }
+                        (_, id_b, _) if id_b.map_or(true, |b| b.is_empty()) => {
+                            return Ok((
+                                local_line,
+                                None,
+                                Some((local_line, "Missing clustering ID".to_string())),
+                            ));
+                        }
+                        _ => {
+                            return Ok((
+                                local_line,
+                                None,
+                                Some((local_line, "Missing annotation ID".to_string())),
+                            ));
+                        }
+                    }
+                    pos = if nl < body.len() { nl + 1 } else { body.len() };
+                }
+                Ok((local_line, Some(ids), None))
+            })
+            .collect();
+
+        let dna_res = dna_handle
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p));
+        let csv_res = csv_handle
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p));
+        (dna_res, csv_res, per_file)
+    });
+
+    dna_res?;
+    let gene_data_len = csv_res?;
+
+    let mut annotation_ids = find_missing::AnnotationIds::default();
+    let mut total_lines = 1usize;
+    let mut ann_result = Ok(());
+    for entry in ann_res {
+        match entry {
+            Ok((n_lines, Some(shard), None)) => {
+                if ann_result.is_ok() {
+                    annotation_ids.extend_from(shard);
+                    total_lines += n_lines;
+                }
+            }
+            Ok((n_lines, None, None)) => {
+                if ann_result.is_ok() {
+                    total_lines += n_lines;
+                }
+            }
+            Ok((_, _, Some((err_offset, msg)))) => {
+                if ann_result.is_ok() {
+                    ann_result = Err(anyhow::anyhow!(
+                        "{msg} in {csv_path} at line {}",
+                        total_lines + err_offset
+                    ));
+                }
+            }
+            Err(e) => {
+                if ann_result.is_ok() {
+                    ann_result = Err(e);
+                }
+            }
         }
     }
-    data_csv.flush()?;
-    let gene_data_len = data_csv
-        .into_inner()
-        .map_err(|error| error.into_error())?
-        .metadata()?
-        .len();
+    let annotation_ids = ann_result.map(|()| (annotation_ids, total_lines));
+
     Ok(EarlyData {
         gene_data_len,
         annotation_ids,

@@ -43,6 +43,15 @@ pub use validation::{is_valid_file, is_valid_folder, is_valid_gene};
 /// Return freed heap arena pages to the OS on glibc Linux targets after large
 /// transient stages so peak RSS does not carry stale arena fragmentation.
 pub fn release_freed_memory() {
+    // Ensure libmimalloc-sys is linked even in lib tests, and purge mimalloc
+    // segments back to the OS (the CLI uses MiMalloc as global allocator).
+    let _ = std::hint::black_box(mimalloc::MiMalloc);
+    unsafe {
+        extern "C" {
+            fn mi_collect(force: bool);
+        }
+        mi_collect(true);
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         extern "C" {

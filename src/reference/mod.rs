@@ -33,14 +33,157 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 pub struct Member {
-    id: String,
+    id: Box<str>,
     sample: u32,
     cluster: u32,
     scaffold: u32,
-    annotation: String,
+    annotation: Box<str>,
     dna: u32,
     refound: bool,
     location: Option<Location>,
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> usize {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = self::fxhash::FxBuildHasher::default().build_hasher();
+    h.write(bytes);
+    h.finish() as usize
+}
+
+/// Single-copy string interner: stores each unique String once in items and
+/// indexes it with a compact 4-byte/slot open-addressed table (no cloned keys).
+struct StrPool {
+    items: Vec<String>,
+    table: Vec<u32>,
+}
+
+impl StrPool {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            table: Vec::new(),
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.table.len() * 2).max(64);
+        let mask = new_cap - 1;
+        let mut table = vec![0u32; new_cap];
+        for (idx, item) in self.items.iter().enumerate() {
+            let mut pos = hash_bytes(item.as_bytes()) & mask;
+            while table[pos] != 0 {
+                pos = (pos + 1) & mask;
+            }
+            table[pos] = (idx as u32) + 1;
+        }
+        self.table = table;
+    }
+
+    #[inline]
+    fn intern_str(&mut self, value: &str) -> Result<u32> {
+        if self.items.len() * 3 >= self.table.len() * 2 {
+            self.grow();
+        }
+        let mask = self.table.len() - 1;
+        let mut pos = hash_bytes(value.as_bytes()) & mask;
+        loop {
+            let slot = self.table[pos];
+            if slot == 0 {
+                let id = u32::try_from(self.items.len()).context("Reference intern pool overflow")?;
+                let mut owned = String::with_capacity(value.len());
+                owned.push_str(value);
+                self.items.push(owned);
+                self.table[pos] = id + 1;
+                return Ok(id);
+            }
+            if self.items[(slot - 1) as usize] == value {
+                return Ok(slot - 1);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn intern_owned(&mut self, value: String) -> Result<u32> {
+        if self.items.len() * 3 >= self.table.len() * 2 {
+            self.grow();
+        }
+        let mask = self.table.len() - 1;
+        let mut pos = hash_bytes(value.as_bytes()) & mask;
+        loop {
+            let slot = self.table[pos];
+            if slot == 0 {
+                let id = u32::try_from(self.items.len()).context("Reference intern pool overflow")?;
+                self.items.push(value);
+                self.table[pos] = id + 1;
+                return Ok(id);
+            }
+            if self.items[(slot - 1) as usize] == value {
+                return Ok(slot - 1);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn into_items(self) -> Vec<String> {
+        self.items
+    }
+}
+
+/// Single-copy byte-slice interner for protein sequences (no cloned Vec<u8> keys).
+struct BytesPool {
+    items: Vec<Vec<u8>>,
+    table: Vec<u32>,
+}
+
+impl BytesPool {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            table: Vec::new(),
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.table.len() * 2).max(64);
+        let mask = new_cap - 1;
+        let mut table = vec![0u32; new_cap];
+        for (idx, item) in self.items.iter().enumerate() {
+            let mut pos = hash_bytes(item) & mask;
+            while table[pos] != 0 {
+                pos = (pos + 1) & mask;
+            }
+            table[pos] = (idx as u32) + 1;
+        }
+        self.table = table;
+    }
+
+    #[inline]
+    fn intern_owned(&mut self, value: Vec<u8>) -> Result<u32> {
+        if self.items.len() * 3 >= self.table.len() * 2 {
+            self.grow();
+        }
+        let mask = self.table.len() - 1;
+        let mut pos = hash_bytes(&value) & mask;
+        loop {
+            let slot = self.table[pos];
+            if slot == 0 {
+                let id = u32::try_from(self.items.len()).context("Reference intern pool overflow")?;
+                self.items.push(value);
+                self.table[pos] = id + 1;
+                return Ok(id);
+            }
+            if self.items[(slot - 1) as usize] == value {
+                return Ok(slot - 1);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn into_items(self) -> Vec<Vec<u8>> {
+        self.items
+    }
 }
 
 pub(crate) struct LoadedMembers {
@@ -119,7 +262,8 @@ pub fn preload_reference<'g>(
     let nodes: Vec<_> = graph.node_indices().collect();
     // Sequence ID -> (family, slot). Slots let `read_members` track which IDs
     // it has seen without a second string set.
-    let mut families = FxMap::default();
+    let total_members: usize = nodes.iter().map(|&n| graph[n].seq_ids.len()).sum();
+    let mut families = FxMap::with_capacity_and_hasher(total_members, Default::default());
     let mut structure_error = None;
     'nodes: for (position, &node) in nodes.iter().enumerate() {
         let cluster = match u32::try_from(position) {
@@ -239,7 +383,7 @@ pub fn generate_pan_genome_reference_with(
                     needed
                         .entry(scaffold)
                         .or_default()
-                        .insert(member.annotation.as_str());
+                        .insert(&member.annotation);
                 }
             }
             let sample = read_locations(path, &needed)?;
@@ -259,7 +403,7 @@ pub fn generate_pan_genome_reference_with(
                         None => *sample
                             .annotations
                             .get(scaffold)
-                            .and_then(|by_id| by_id.get(member.annotation.as_str()))
+                            .and_then(|by_id| by_id.get(&*member.annotation))
                             .with_context(|| {
                                 format!("Missing GFF location for member {}", member.id)
                             })?,
@@ -336,7 +480,7 @@ pub fn generate_pan_genome_reference_with(
             id
         };
         calls.push((
-            member.id,
+            member.id.into_string(),
             Call {
                 sample: member.sample,
                 contig,
@@ -355,33 +499,21 @@ pub fn generate_pan_genome_reference_with(
     drop(dna_pool);
     drop(dna_remap);
     drop(resolved_coords);
+    crate::release_freed_memory();
 
-    // Protein IDs are assigned in order of each allele's first appearance,
-    // which is DNA ID order; translating the alleles in parallel and then
-    // interning them in that order gives the same IDs as translating each
-    // new allele inside the loop above. (A protein ID never exceeds its DNA
-    // ID, so its u32 conversion cannot fail where the DNA one did not.)
     let translated: Vec<Vec<u8>> = pools.dna.par_iter().map(|dna| translate(dna)).collect();
-    let mut protein_ids = FxMap::<Vec<u8>, usize>::default();
+    let mut protein_pool = BytesPool::new();
     let mut dna_proteins = Vec::with_capacity(translated.len());
     for protein in translated {
-        let id = match protein_ids.get(protein.as_slice()) {
-            Some(&id) => id,
-            None => {
-                let id = pools.protein.len();
-                pools.protein.push(protein.clone());
-                protein_ids.insert(protein, id);
-                id
-            }
-        };
-        dna_proteins.push(u32::try_from(id)?);
+        dna_proteins.push(protein_pool.intern_owned(protein)?);
     }
+    pools.protein = protein_pool.into_items();
     for (_, call) in &mut calls {
         call.protein = dna_proteins[call.dna as usize];
     }
+    drop(dna_proteins);
     calls.par_sort_by_key(|(_, call)| (call.sample, call.contig, call.start, call.end));
     let (member_ids, calls): (Vec<_>, Vec<_>) = calls.into_iter().unzip();
-    drop(protein_ids);
     let mut groups = FxMap::<u32, Vec<usize>>::default();
     for (index, call) in calls.iter().enumerate() {
         groups.entry(call.cluster).or_default().push(index);
@@ -621,33 +753,6 @@ struct MemberChunk {
     error: Option<MemberError>,
 }
 
-#[inline]
-fn intern_str(value: &str, pool: &mut Vec<String>, map: &mut FxMap<String, u32>) -> Result<u32> {
-    if let Some(&id) = map.get(value) {
-        return Ok(id);
-    }
-    let id = u32::try_from(pool.len()).context("Reference intern pool overflow")?;
-    let owned = value.to_string();
-    pool.push(owned.clone());
-    map.insert(owned, id);
-    Ok(id)
-}
-
-#[inline]
-fn intern_owned(
-    value: String,
-    pool: &mut Vec<String>,
-    map: &mut FxMap<String, u32>,
-) -> Result<u32> {
-    if let Some(&id) = map.get(value.as_str()) {
-        return Ok(id);
-    }
-    let id = u32::try_from(pool.len()).context("Reference intern pool overflow")?;
-    pool.push(value.clone());
-    map.insert(value, id);
-    Ok(id)
-}
-
 /// Parse one line range of gene_data.csv exactly as the serial loop did,
 /// except for the duplicate check, which needs every earlier line and is
 /// done when the chunks are merged in order.
@@ -664,8 +769,8 @@ fn read_member_chunk(
         lines: 0,
         error: None,
     };
-    let mut dna_map = FxMap::<String, u32>::default();
-    let mut scaffold_map = FxMap::<String, u32>::default();
+    let mut dna_pool = StrPool::new();
+    let mut scaffold_pool = StrPool::new();
     let mut upper_buf = Vec::<u8>::new();
     let mut lines = match LineReader::open_range(path, start, end) {
         Ok(lines) => lines,
@@ -679,7 +784,7 @@ fn read_member_chunk(
             Ok(line) => line,
             Err(error) => {
                 chunk.error = Some(MemberError::Plain(error.into(), None));
-                return chunk;
+                break;
             }
         };
         let mut fields = [""; 8];
@@ -698,7 +803,7 @@ fn read_member_chunk(
         };
         if count != 8 {
             chunk.error = Some(MemberError::InvalidAt(current_line));
-            return chunk;
+            break;
         }
         let id = fields[2];
         match parse_member(
@@ -706,32 +811,29 @@ fn read_member_chunk(
             cluster,
             sample_count,
             &mut upper_buf,
-            &mut chunk.dna_pool,
-            &mut dna_map,
-            &mut chunk.scaffold_pool,
-            &mut scaffold_map,
+            &mut dna_pool,
+            &mut scaffold_pool,
         ) {
             Ok(member) => chunk.members.push((slot, member)),
             Err(error) => {
                 chunk.error = Some(MemberError::Plain(error, Some((slot, id.to_string()))));
-                return chunk;
+                break;
             }
         }
     }
+    chunk.dna_pool = dna_pool.into_items();
+    chunk.scaffold_pool = scaffold_pool.into_items();
     chunk
 }
 
 /// The checks and fields after the duplicate-ID check, in the original order.
-#[allow(clippy::too_many_arguments)]
 fn parse_member(
     fields: &[&str; 8],
     cluster: u32,
     sample_count: usize,
     upper_buf: &mut Vec<u8>,
-    dna_pool: &mut Vec<String>,
-    dna_map: &mut FxMap<String, u32>,
-    scaffold_pool: &mut Vec<String>,
-    scaffold_map: &mut FxMap<String, u32>,
+    dna_pool: &mut StrPool,
+    scaffold_pool: &mut StrPool,
 ) -> Result<Member> {
     let id = fields[2];
     let sample: usize = id
@@ -755,14 +857,18 @@ fn parse_member(
     } else {
         None
     };
-    let dna = intern_str(upper_dna, dna_pool, dna_map)?;
-    let scaffold = intern_str(fields[1], scaffold_pool, scaffold_map)?;
+    let dna = dna_pool.intern_str(upper_dna)?;
+    let scaffold = scaffold_pool.intern_str(fields[1])?;
     Ok(Member {
-        id: id.into(),
+        id: Box::<str>::from(id),
         sample,
         cluster,
         scaffold,
-        annotation: fields[3].into(),
+        annotation: if refound {
+            Box::<str>::default()
+        } else {
+            Box::<str>::from(fields[3])
+        },
         dna,
         refound,
         location,
@@ -778,10 +884,8 @@ fn read_members(
     sample_count: usize,
 ) -> Result<LoadedMembers> {
     let mut members = Vec::with_capacity(families.len());
-    let mut dna_pool = Vec::<String>::new();
-    let mut dna_map = FxMap::<String, u32>::default();
-    let mut scaffold_pool = Vec::<String>::new();
-    let mut scaffold_map = FxMap::<String, u32>::default();
+    let mut dna_pool = StrPool::new();
+    let mut scaffold_pool = StrPool::new();
     let mut seen = vec![false; families.len()];
     let mut seen_count = 0usize;
     let mut lines = LineReader::open(path)?;
@@ -802,11 +906,11 @@ fn read_members(
     for chunk in chunks {
         let mut dna_remap = Vec::with_capacity(chunk.dna_pool.len());
         for seq in chunk.dna_pool {
-            dna_remap.push(intern_owned(seq, &mut dna_pool, &mut dna_map)?);
+            dna_remap.push(dna_pool.intern_owned(seq)?);
         }
         let mut scaffold_remap = Vec::with_capacity(chunk.scaffold_pool.len());
         for scaffold in chunk.scaffold_pool {
-            scaffold_remap.push(intern_owned(scaffold, &mut scaffold_pool, &mut scaffold_map)?);
+            scaffold_remap.push(scaffold_pool.intern_owned(scaffold)?);
         }
         for (slot, mut member) in chunk.members {
             if std::mem::replace(&mut seen[slot as usize], true) {
@@ -847,8 +951,8 @@ fn read_members(
     }
     Ok(LoadedMembers {
         members,
-        dna_pool,
-        scaffold_pool,
+        dna_pool: dna_pool.into_items(),
+        scaffold_pool: scaffold_pool.into_items(),
     })
 }
 
@@ -883,59 +987,98 @@ fn refound_location(description: &str, id: &str) -> Result<Location> {
 }
 
 fn read_locations(path: &str, needed: &NeededAnnotations<'_>) -> Result<SampleLocations> {
+    let raw = std::fs::read(path).with_context(|| format!("Failed to open {path}"))?;
     let mut contigs = FxMap::default();
     let mut lengths = Vec::<usize>::new();
     let mut annotations: FxMap<String, FxMap<String, Location>> = FxMap::default();
     let mut needed_rows = String::new();
-    let mut fasta = false;
-    let mut current = None;
-    let mut lines = LineReader::open(path)?;
-    while let Some(line) = lines.next_line() {
-        let line = line?.trim();
-        if line == "##FASTA" {
-            if fasta {
+
+    // Locate the ##FASTA section boundary line.
+    let mut fasta_start = None;
+    let mut gff_end = raw.len();
+    let mut pos = 0usize;
+    let finder = memchr::memmem::Finder::new(b"##FASTA");
+    while let Some(rel) = finder.find(&raw[pos..]) {
+        let hit = pos + rel;
+        let line_start = memchr::memrchr(b'\n', &raw[..hit]).map_or(0, |p| p + 1);
+        let line_end = memchr::memchr(b'\n', &raw[hit..]).map_or(raw.len(), |r| hit + r);
+        let trimmed = raw[line_start..line_end].trim_ascii();
+        if trimmed == b"##FASTA" {
+            if fasta_start.is_some() {
                 bail!("Multiple FASTA sections in reference input {path}");
             }
-            fasta = true;
+            gff_end = line_start;
+            fasta_start = Some(if line_end < raw.len() { line_end + 1 } else { raw.len() });
+        }
+        pos = if line_end < raw.len() { line_end + 1 } else { raw.len() };
+    }
+    let fasta_start = fasta_start.with_context(|| format!("Missing FASTA section in reference input {path}"))?;
+
+    // Scan GFF lines (before ##FASTA) directly in bytes.
+    let gff = &raw[..gff_end];
+    let mut gpos = 0usize;
+    while gpos < gff.len() {
+        let nl = memchr::memchr(b'\n', &gff[gpos..]).map_or(gff.len(), |r| gpos + r);
+        let line_bytes = gff[gpos..nl].trim_ascii();
+        gpos = if nl < gff.len() { nl + 1 } else { gff.len() };
+        if line_bytes.is_empty() || line_bytes[0] == b'#' {
             continue;
         }
-        if !fasta {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            // Match the existing Rustaroo parser's removal of commas, but never
-            // use this evidence parser to change accepted CDS or their sequence.
-            let line: std::borrow::Cow<str> = if line.contains(',') {
-                line.replace(',', "").into()
-            } else {
-                line.into()
-            };
-            // The first nine tab-separated fields, as a full split would give.
-            let mut fields = [""; 9];
-            let mut count = 0;
-            for field in line.split('\t').take(9) {
-                fields[count] = field;
-                count += 1;
-            }
-            if count < 9 || fields[2] != "CDS" {
-                continue;
-            }
-            let Some(id) = fields[8]
-                .split(';')
-                .find_map(|attr| attr.trim().strip_prefix("ID="))
-            else {
-                continue;
-            };
-            if !needed
-                .get(fields[0])
-                .is_some_and(|annotations| annotations.contains(id))
-            {
-                continue;
-            }
-            needed_rows.push_str(&line);
-            needed_rows.push('\n');
-        } else if let Some(header) = line.strip_prefix('>') {
-            let id = header
+        let line_str = std::str::from_utf8(line_bytes)
+            .with_context(|| format!("Invalid UTF-8 in GFF {path}"))?;
+        let line: std::borrow::Cow<str> = if memchr::memchr(b',', line_bytes).is_some() {
+            line_str.replace(',', "").into()
+        } else {
+            line_str.into()
+        };
+        let mut fields = [""; 9];
+        let mut count = 0;
+        for field in line.split('\t').take(9) {
+            fields[count] = field;
+            count += 1;
+        }
+        if count < 9 || fields[2] != "CDS" {
+            continue;
+        }
+        let Some(id) = fields[8]
+            .split(';')
+            .find_map(|attr| attr.trim().strip_prefix("ID="))
+        else {
+            continue;
+        };
+        if !needed
+            .get(fields[0])
+            .is_some_and(|annotations| annotations.contains(id))
+        {
+            continue;
+        }
+        needed_rows.push_str(&line);
+        needed_rows.push('\n');
+    }
+
+    // Count FASTA contig lengths directly from bytes without per-line UTF-8/String overhead.
+    let fb = &raw[fasta_start..];
+    let mut fpos = 0usize;
+    let mut current: Option<usize> = None;
+    while fpos < fb.len() {
+        let nl = memchr::memchr(b'\n', &fb[fpos..]).map_or(fb.len(), |r| fpos + r);
+        let mut line = &fb[fpos..nl];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        if line.first().is_some_and(|b| b.is_ascii_whitespace())
+            || line.last().is_some_and(|b| b.is_ascii_whitespace())
+        {
+            line = line.trim_ascii();
+        }
+        fpos = if nl < fb.len() { nl + 1 } else { fb.len() };
+        if line.is_empty() {
+            continue;
+        }
+        if line[0] == b'>' {
+            let hdr = std::str::from_utf8(&line[1..])
+                .with_context(|| format!("Invalid UTF-8 in FASTA header of {path}"))?;
+            let id = hdr
                 .split_whitespace()
                 .next()
                 .context("Empty reference contig name")?;
@@ -946,7 +1089,7 @@ fn read_locations(path: &str, needed: &NeededAnnotations<'_>) -> Result<SampleLo
             contigs.insert(id.to_string(), index);
             lengths.push(0);
             current = Some(index as usize);
-        } else if !line.is_empty() {
+        } else {
             let index =
                 current.with_context(|| format!("Sequence without a FASTA header in {path}"))?;
             lengths[index] = lengths[index]
@@ -954,9 +1097,7 @@ fn read_locations(path: &str, needed: &NeededAnnotations<'_>) -> Result<SampleLo
                 .context("Contig length overflow")?;
         }
     }
-    if !fasta {
-        bail!("Missing FASTA section in reference input {path}");
-    }
+
     for cds in gff_cds(&needed_rows, false)
         .with_context(|| format!("Reading reference annotations in {path}"))?
     {

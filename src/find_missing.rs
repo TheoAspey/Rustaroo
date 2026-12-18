@@ -1,6 +1,6 @@
 //! Missing-gene sequence search in neighboring annotation windows.
 
-use crate::alignment::{RefindAlignment, RefindMatcher, RefindScratch, WindowFilter};
+use crate::alignment::{ExactCheck, RefindAlignment, RefindMatcher, RefindScratch, WindowFilter};
 use crate::line_reader::LineReader;
 use crate::network::Graph;
 use crate::network::{GeneEdge, GeneNode};
@@ -110,6 +110,7 @@ pub fn find_missing_with_ids(
     let filter_ctx = ConflictFilterContext::new(graph, options.creation_order_ties);
     let parallel_inner = gff_files.len() < rayon::current_num_threads().saturating_mul(2);
     let cache = RefindCache::new(ALIGNMENT_CACHE_BUDGET);
+    let uses = MatcherUses::new(&search_list, &merged_sequences);
     let hits: Result<Vec<_>> = gff_files
         .par_iter()
         .enumerate()
@@ -126,6 +127,7 @@ pub fn find_missing_with_ids(
                     &cache,
                     parallel_inner,
                     Some((graph, &filter_ctx)),
+                    Some(&uses),
                     scratch,
                 )
                 .with_context(|| format!("Missing-gene search failed for {file}")),
@@ -141,6 +143,7 @@ pub fn find_missing_with_ids(
         }
     };
     let stats = cache.alignments.stats();
+    drop(uses);
     drop(cache);
     let search_elapsed = search_started.elapsed();
     log::info!(
@@ -187,22 +190,27 @@ pub fn find_missing_with_ids(
             .append(true)
             .open(gene_data_file)?,
     );
-    for (member_idx, result) in genome_hits.into_iter().enumerate() {
+    let translated_hits: Vec<Result<Vec<(NodeIndex, SearchHit, String)>>> = genome_hits
+        .into_par_iter()
+        .map(|result| {
+            let mut out = Vec::with_capacity(result.hits.len());
+            for (node_idx, hit) in result.hits {
+                if hit.sequence.is_empty() || graph.node_weight(node_idx).is_none() {
+                    continue;
+                }
+                let target_protein = graph[node_idx]
+                    .protein
+                    .first()
+                    .context("Missing refound-family protein")?;
+                let hit_protein = translate_to_match(&hit.sequence, target_protein);
+                out.push((node_idx, hit, hit_protein));
+            }
+            Ok(out)
+        })
+        .collect();
+    for (member_idx, result) in translated_hits.into_iter().enumerate() {
         let gff_file = &gff_files[member_idx];
-        for (node_idx, hit) in result.hits {
-            if hit.sequence.is_empty() {
-                continue;
-            }
-
-            if graph.node_weight(node_idx).is_none() {
-                continue;
-            }
-
-            let target_protein = graph[node_idx]
-                .protein
-                .first()
-                .context("Missing refound-family protein")?;
-            let hit_protein = translate_to_match(&hit.sequence, target_protein);
+        for (node_idx, hit, hit_protein) in result? {
             let node = &mut graph[node_idx];
 
             if !node.members.insert(member_idx) {
@@ -374,14 +382,14 @@ struct GeneSearch<'a> {
 }
 
 const MIB: usize = 1024 * 1024;
-const ALIGNMENT_CACHE_MIB: usize = 256;
+const ALIGNMENT_CACHE_MIB: usize = 96;
 const ALIGNMENT_CACHE_BUDGET: usize = ALIGNMENT_CACHE_MIB * MIB;
 const ALIGNMENT_CACHE_SHARDS: usize = 64;
 // Account conservatively for table/queue slots and the window allocation.
 const ALIGNMENT_ENTRY_OVERHEAD: usize = 256;
 
 struct RefindCache {
-    matchers: DashMap<String, Arc<CachedMatcher>>,
+    matchers: DashMap<String, Arc<CachedMatcher>, crate::reference::fxhash::FxBuildHasher>,
     next_query_id: AtomicUsize,
     alignments: AlignmentCache,
 }
@@ -398,13 +406,90 @@ struct CachedMatcher {
     matcher: RefindMatcher,
 }
 
+/// Lookups still to come for each distinct query sequence. Most queries are
+/// a genome's own merged allele and are looked up once, so the matcher cache
+/// would otherwise keep a prepared matcher for every allele of every genome
+/// until the search ends. A matcher is dropped after its last lookup; it is
+/// a pure function of its sequence, so this never changes a result (an
+/// undercount would only rebuild it under a fresh cache key).
+struct MatcherUses<'a>(crate::reference::fxhash::HashMap<&'a str, AtomicUsize>);
+
+impl<'a> MatcherUses<'a> {
+    fn new(
+        search_list: &HashMap<usize, GenomeSearch<'a>>,
+        merged_sequences: &'a MergedSequences,
+    ) -> Self {
+        // Count by address first: searches share their family's sequence and
+        // merged alleles are interned, so few distinct strings get hashed.
+        let mut by_address: crate::reference::fxhash::HashMap<(usize, usize), (&'a str, usize)> =
+            Default::default();
+        let mut add = |sequence: &'a str| {
+            by_address
+                .entry((sequence.as_ptr() as usize, sequence.len()))
+                .or_insert((sequence, 0))
+                .1 += 1;
+        };
+        for (&member, genome) in search_list {
+            for &(node, _) in &genome.conflicts {
+                if let Some(sequence) = merged_sequences.get(member, node) {
+                    add(sequence);
+                }
+            }
+            for search in &genome.searches {
+                add(search.sequence);
+            }
+        }
+        let mut uses: crate::reference::fxhash::HashMap<&'a str, usize> = Default::default();
+        for (sequence, count) in by_address.into_values() {
+            *uses.entry(sequence).or_default() += count;
+        }
+        // Only track sequences looked up more than once; single-use sequences
+        // bypass the matcher cache entirely so they never bloat the DashMap.
+        Self(
+            uses.into_iter()
+                .filter(|&(_, count)| count >= 8)
+                .map(|(sequence, count)| (sequence, AtomicUsize::new(count)))
+                .collect(),
+        )
+    }
+
+    #[inline]
+    fn is_reused(&self, sequence: &str) -> bool {
+        self.0.contains_key(sequence)
+    }
+
+    fn release(&self, cache: &RefindCache, sequence: &str) {
+        if let Some(left) = self.0.get(sequence) {
+            if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                cache.matchers.remove(sequence);
+            }
+        }
+    }
+}
+
 impl RefindCache {
     fn new(budget: usize) -> Self {
         Self {
-            matchers: DashMap::new(),
+            matchers: DashMap::with_hasher(Default::default()),
             next_query_id: AtomicUsize::new(0),
             alignments: AlignmentCache::new(budget),
         }
+    }
+
+    fn get_with_uses(&self, sequence: &str, uses: Option<&MatcherUses<'_>>) -> Option<Arc<CachedMatcher>> {
+        if sequence.is_empty() {
+            return None;
+        }
+        if let Some(uses) = uses {
+            if !uses.is_reused(sequence) {
+                return Some(Arc::new(CachedMatcher {
+                    id: self.next_query_id.fetch_add(1, Ordering::Relaxed),
+                    matcher: RefindMatcher::new(sequence.as_bytes())
+                        .expect("query is nonempty"),
+                }));
+            }
+        }
+        self.get(sequence)
     }
 
     fn get(&self, sequence: &str) -> Option<Arc<CachedMatcher>> {
@@ -725,6 +810,7 @@ fn search_gff_file(
         cache,
         true,
         None,
+        None,
         &mut SearchScratch::default(),
     )
 }
@@ -740,77 +826,90 @@ fn search_gff_file_impl(
     cache: &RefindCache,
     parallel_inner: bool,
     filter: Option<(&Graph<GeneNode, GeneEdge>, &ConflictFilterContext)>,
+    uses: Option<&MatcherUses<'_>>,
     scratch: &mut SearchScratch,
 ) -> Result<GenomeHits> {
-    let content = std::fs::read_to_string(gff_file)?;
-    let parts: Vec<&str> = content.split("##FASTA").collect();
-
-    if parts.len() != 2 {
+    let raw_file = std::fs::read(gff_file)?;
+    let mut markers = memchr::memmem::find_iter(&raw_file, b"##FASTA");
+    let (Some(marker), None) = (markers.next(), markers.next()) else {
         anyhow::bail!("Expected one ##FASTA section when searching {}", gff_file);
-    }
-
-    // Parse FASTA sequences into compact u32-indexed contig tables.
-    let mut contig_names: Vec<String> = Vec::new();
-    let mut contig_seqs: Vec<String> = Vec::new();
-    let mut contig_name_to_idx: crate::reference::fxhash::HashMap<String, u32> = Default::default();
-    let mut current_id = String::new();
-    let mut current_seq = String::new();
-
-    let push_contig = |id: String,
-                       seq: String,
-                       contig_names: &mut Vec<String>,
-                       contig_seqs: &mut Vec<String>,
-                       contig_name_to_idx: &mut crate::reference::fxhash::HashMap<String, u32>|
-     -> Result<()> {
-        if let Some(&idx) = contig_name_to_idx.get(&id) {
-            contig_seqs[idx as usize] = seq;
-        } else {
-            let idx = u32::try_from(contig_names.len()).context("Too many contigs in GFF")?;
-            contig_name_to_idx.insert(id.clone(), idx);
-            contig_names.push(id);
-            contig_seqs.push(seq);
-        }
-        Ok(())
     };
+    let gff_str = std::str::from_utf8(&raw_file[..marker])
+        .with_context(|| format!("Invalid UTF-8 in GFF section of {}", gff_file))?;
+    let fb = &raw_file[marker + "##FASTA".len()..];
 
-    for line in parts[1].lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('>') {
-            if !current_id.is_empty() {
-                push_contig(
-                    std::mem::take(&mut current_id),
-                    std::mem::take(&mut current_seq),
-                    &mut contig_names,
-                    &mut contig_seqs,
-                    &mut contig_name_to_idx,
-                )?;
+    // Index FASTA contig spans & lengths without copying unsearched contigs.
+    let mut contig_names: Vec<String> = Vec::new();
+    let mut contig_spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut contig_name_to_idx: crate::reference::fxhash::HashMap<String, u32> = Default::default();
+    {
+        let mut fpos = 0usize;
+        while let Some(rel) = memchr::memchr(b'>', &fb[fpos..]) {
+            let hdr_start = fpos + rel;
+            if hdr_start > fpos {
+                let line_start = memchr::memrchr(b'\n', &fb[..hdr_start]).map_or(0, |p| p + 1);
+                if fb[line_start..hdr_start].iter().any(|b| !b.is_ascii_whitespace()) {
+                    fpos = hdr_start + 1;
+                    continue;
+                }
             }
-            current_id = line[1..]
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_string();
-            current_seq = String::new();
-        } else {
-            current_seq.push_str(line);
+            let hdr_end = memchr::memchr(b'\n', &fb[hdr_start..]).map_or(fb.len(), |r| hdr_start + r);
+            let hdr = std::str::from_utf8(&fb[hdr_start + 1..hdr_end])
+                .with_context(|| format!("Invalid UTF-8 in FASTA header of {}", gff_file))?;
+            let id = hdr.split_whitespace().next().unwrap_or("").to_string();
+            let seq_start = if hdr_end < fb.len() { hdr_end + 1 } else { fb.len() };
+            let mut seq_end = fb.len();
+            let mut scan = seq_start;
+            while let Some(r2) = memchr::memchr(b'>', &fb[scan..]) {
+                let cand = scan + r2;
+                let ls = memchr::memrchr(b'\n', &fb[seq_start..cand]).map_or(seq_start, |p| seq_start + p + 1);
+                if fb[ls..cand].iter().all(|b| b.is_ascii_whitespace()) {
+                    seq_end = ls;
+                    break;
+                }
+                scan = cand + 1;
+            }
+            if !id.is_empty() {
+                let raw = &fb[seq_start..seq_end];
+                let mut seq_len = 0usize;
+                let mut p = 0usize;
+                while p < raw.len() {
+                    let nl = memchr::memchr(b'\n', &raw[p..]).map_or(raw.len(), |r| p + r);
+                    seq_len += raw[p..nl].trim_ascii().len();
+                    p = if nl < raw.len() { nl + 1 } else { raw.len() };
+                }
+                if let Some(&idx) = contig_name_to_idx.get(&id) {
+                    contig_spans[idx as usize] = (seq_start, seq_end, seq_len);
+                } else {
+                    let idx = u32::try_from(contig_names.len()).context("Too many contigs in GFF")?;
+                    contig_name_to_idx.insert(id.clone(), idx);
+                    contig_names.push(id);
+                    contig_spans.push((seq_start, seq_end, seq_len));
+                }
+            }
+            fpos = seq_end;
         }
     }
-    if !current_id.is_empty() {
-        push_contig(
-            current_id,
-            current_seq,
-            &mut contig_names,
-            &mut contig_seqs,
-            &mut contig_name_to_idx,
-        )?;
-    }
 
+    let mut needed_anchors: crate::reference::fxhash::HashSet<&str> =
+        crate::reference::fxhash::HashSet::with_capacity_and_hasher(
+            search.conflicts.len() + search.searches.len() * 2,
+            Default::default(),
+        );
+    for &(_, anchor) in &search.conflicts {
+        needed_anchors.insert(anchor);
+    }
+    for gene_search in &search.searches {
+        for &anchor in &gene_search.anchors {
+            needed_anchors.insert(anchor);
+        }
+    }
     let mut annotations: crate::reference::fxhash::HashMap<String, (u32, usize, usize)> =
-        Default::default();
-    for cds in gff_cds(parts[0], true)? {
+        crate::reference::fxhash::HashMap::with_capacity_and_hasher(
+            needed_anchors.len(),
+            Default::default(),
+        );
+    for cds in gff_cds(gff_str, true)? {
         let id = cds
             .id
             .context("Missing CDS annotation ID in missing-gene search")?;
@@ -818,7 +917,7 @@ fn search_gff_file_impl(
         let &contig_idx = contig_name_to_idx
             .get(cds.seqid)
             .with_context(|| format!("Missing contig {} in {}", cds.seqid, gff_file))?;
-        let sequence_len = contig_seqs[contig_idx as usize].len();
+        let sequence_len = contig_spans[contig_idx as usize].2;
         // The initial reader already left an origin-spanning CDS out of the
         // pangenome. This second pass must do the same, or the search aborts
         // on a gene it will never use as an anchor.
@@ -833,14 +932,15 @@ fn search_gff_file_impl(
             );
             continue;
         }
-        annotations.insert(id.to_string(), (contig_idx, start, end));
+        if needed_anchors.contains(id) {
+            annotations.insert(id.to_string(), (contig_idx, start, end));
+        }
     }
+    drop(needed_anchors);
 
-    // Release the raw GFF file text before allocating reverse-complement contigs.
-    drop(content);
     drop(contig_name_to_idx);
 
-    let mut needs_rc = vec![false; contig_seqs.len()];
+    let mut needs_rc = vec![false; contig_spans.len()];
     for &(node, anchor) in &search.conflicts {
         let &(contig_idx, _, _) = annotations
             .get(anchor)
@@ -857,6 +957,38 @@ fn search_gff_file_impl(
             needs_rc[contig_idx as usize] = true;
         }
     }
+
+    // Materialize only contigs that are actually searched, then release raw_file.
+    let mut contig_seqs: Vec<String> = Vec::with_capacity(contig_spans.len());
+    for (ci, &(seq_start, seq_end, seq_len)) in contig_spans.iter().enumerate() {
+        if !needs_rc[ci] {
+            contig_seqs.push(String::new());
+            continue;
+        }
+        let raw = &fb[seq_start..seq_end];
+        let mut seq_bytes = Vec::with_capacity(seq_len);
+        let mut p = 0usize;
+        while p < raw.len() {
+            let nl = memchr::memchr(b'\n', &raw[p..]).map_or(raw.len(), |r| p + r);
+            seq_bytes.extend_from_slice(raw[p..nl].trim_ascii());
+            p = if nl < raw.len() { nl + 1 } else { raw.len() };
+        }
+        let seq = String::from_utf8(seq_bytes)
+            .with_context(|| format!("Invalid UTF-8 in FASTA sequence of {}", gff_file))?;
+        contig_seqs.push(seq);
+    }
+    drop(raw_file);
+
+    let contig_ambig: Vec<Vec<usize>> = contig_seqs
+        .iter()
+        .enumerate()
+        .map(|(ci, seq)| {
+            if !needs_rc[ci] {
+                return Vec::new();
+            }
+            find_ambig_positions(seq.as_bytes())
+        })
+        .collect();
 
     let rc_contigs: Vec<String> = contig_seqs
         .iter()
@@ -882,12 +1014,13 @@ fn search_gff_file_impl(
             let offset = start.saturating_sub(options.search_radius);
             let window_end = end.saturating_add(options.search_radius).min(contig.len());
             let min_match = (end - start) as f64 / sequence.len() as f64;
-            let found = cache.get(sequence).and_then(|matcher| {
+            let found = cache.get_with_uses(sequence, uses).and_then(|matcher| {
                 search_prepared(
                     sequence,
                     &matcher,
                     contig,
                     reverse,
+                    Some(&contig_ambig[contig_idx as usize]),
                     offset,
                     window_end,
                     min_match,
@@ -897,6 +1030,9 @@ fn search_gff_file_impl(
                     scratch,
                 )
             });
+            if let Some(uses) = uses {
+                uses.release(cache, sequence);
+            }
             if let Some(found) = found {
                 (found.start, found.end)
             } else {
@@ -939,7 +1075,7 @@ fn search_gff_file_impl(
      -> Option<(NodeIndex, u32, SearchHit)> {
         let mut best_hit: Option<(u32, SearchHit)> = None;
         let mut best_score = 0.0;
-        let matcher = cache.get(gene_search.sequence);
+        let matcher = cache.get_with_uses(gene_search.sequence, uses);
         let mut windows = crate::reference::fxhash::HashSet::default();
 
         for &anchor in &gene_search.anchors {
@@ -961,6 +1097,7 @@ fn search_gff_file_impl(
                     matcher,
                     contig_seq,
                     rc_contig,
+                    Some(&contig_ambig[contig_idx as usize]),
                     offset,
                     window_end,
                     options.prop_match,
@@ -980,6 +1117,10 @@ fn search_gff_file_impl(
                     best_hit = Some((contig_idx, hit));
                 }
             }
+        }
+        drop(matcher);
+        if let Some(uses) = uses {
+            uses.release(cache, gene_search.sequence);
         }
 
         let found = best_hit
@@ -1086,6 +1227,7 @@ fn search_both_strands(
         &matcher,
         contig,
         reverse,
+        None,
         offset,
         window_end,
         prop_match,
@@ -1096,11 +1238,13 @@ fn search_both_strands(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_prepared(
     query: &str,
     matcher: &CachedMatcher,
     contig: &str,
     reverse: &str,
+    contig_ambig: Option<&[usize]>,
     offset: usize,
     window_end: usize,
     prop_match: f64,
@@ -1121,45 +1265,84 @@ fn search_prepared(
         &contig[offset..window_end],
         &reverse[contig.len() - window_end..contig.len() - offset],
     ];
+    let has_ambig = match contig_ambig {
+        Some(ambig) => {
+            if ambig.is_empty() {
+                false
+            } else {
+                let idx = ambig.partition_point(|&p| p < offset);
+                idx < ambig.len() && ambig[idx] < window_end
+            }
+        }
+        None => targets[0].bytes().any(|b| BASE_CODES[usize::from(b)] >= 4),
+    };
     let filter = matcher.matcher.window_filter(threshold, prop_match);
-    let filter = if filter != WindowFilter::Full
-        && targets[0].bytes().any(|b| BASE_CODES[usize::from(b)] >= 4)
-    {
+    let filter = if filter != WindowFilter::Full && has_ambig {
         WindowFilter::Full
     } else {
         filter
     };
-    // Keep cheap rejections and proven exact winners out of the window cache.
-    // The latter depend on the exact cutoffs, not just their filter class.
-    let possible = targets.map(|target| {
-        filter != WindowFilter::HighIdentity
-            || matcher.matcher.possible_high_identity(target.as_bytes())
-    });
-    if !possible[0] && !possible[1] {
+    let hi_spans: [Option<(usize, usize)>; 2] = if filter == WindowFilter::HighIdentity {
+        [
+            matcher
+                .matcher
+                .locate_high_identity(targets[0].as_bytes(), &mut scratch.alignment),
+            matcher
+                .matcher
+                .locate_high_identity(targets[1].as_bytes(), &mut scratch.alignment),
+        ]
+    } else {
+        [Some((0, targets[0].len())), Some((0, targets[1].len()))]
+    };
+    if hi_spans[0].is_none() && hi_spans[1].is_none() {
         return None;
     }
-    // Either strand determines its reverse complement exactly. Cache both
-    // alignments against one verified window, even if it recurs in reverse.
     let canonical = usize::from(targets[1] < targets[0]);
-    let exact = if filter == WindowFilter::HighCoverage && threshold < 1.0 && prop_match < 1.0 {
-        matcher.matcher.dominant_exact([
-            targets[canonical].as_bytes(),
-            targets[canonical ^ 1].as_bytes(),
-        ])
+    let (exact_dom, exact_partial, exact_checked) = if matches!(
+        filter,
+        WindowFilter::HighCoverage | WindowFilter::Identity80 | WindowFilter::HighIdentity
+    ) && threshold < 1.0
+        && prop_match < 1.0
+    {
+        match matcher.matcher.dominant_exact_with(
+            [
+                targets[canonical].as_bytes(),
+                targets[canonical ^ 1].as_bytes(),
+            ],
+            [hi_spans[canonical].is_some(), hi_spans[canonical ^ 1].is_some()],
+            filter,
+        ) {
+            ExactCheck::Dominant(res) => (Some(res), [None, None], true),
+            ExactCheck::Partial(partial) => (None, partial, true),
+        }
     } else {
-        None
+        (None, [None, None], false)
     };
-    let alignments = exact.unwrap_or_else(|| {
+    let alignments = exact_dom.unwrap_or_else(|| {
         cache.get_or_align((matcher.id, filter), targets[canonical], || {
             let mut align = |strand: usize| {
-                if !possible[strand] {
-                    return None;
+                let span = hi_spans[strand]?;
+                if let Some(hit) = exact_partial[canonical ^ strand] {
+                    return Some(hit);
+                }
+                if filter == WindowFilter::HighIdentity {
+                    let core = targets[strand].as_bytes();
+                    if let Some(definitive) = matcher.matcher.align_high_identity_span(
+                        core,
+                        span,
+                        exact_checked,
+                        &mut scratch.alignment,
+                        &mut scratch.padded,
+                    ) {
+                        return definitive;
+                    }
                 }
                 pad_target(&mut scratch.padded, targets[strand], padding);
-                matcher.matcher.align_window(
+                matcher.matcher.align_window_opt(
                     scratch.padded.as_bytes(),
                     &mut scratch.alignment,
                     filter,
+                    exact_checked,
                 )
             };
             let first = align(canonical);
@@ -1177,7 +1360,7 @@ fn search_prepared(
         let Some(alignment) = alignments[canonical ^ strand] else {
             continue;
         };
-        let masked = target.contains("NNNNNNNNNNNNNNNNNNNN");
+        let masked = has_ambig && target.contains("NNNNNNNNNNNNNNNNNNNN");
         let (base, start, end) =
             if !masked && alignment.start >= padding && alignment.end <= padding + target.len() {
                 (*target, alignment.start - padding, alignment.end - padding)
@@ -1326,6 +1509,42 @@ impl AnnotationIds {
             return self.overflow.get(key).map(String::as_str);
         }
         None
+    }
+
+    pub fn extend_from(&mut self, other: AnnotationIds) {
+        if other.is_empty() {
+            return;
+        }
+        let base_offset = self.arena.len() as u64;
+        let can_bulk = base_offset + (other.arena.len() as u64) <= Self::MAX_ARENA_OFFSET
+            && self.overflow.is_empty()
+            && other.overflow.is_empty();
+        if can_bulk {
+            self.arena.extend_from_slice(&other.arena);
+            self.packed.reserve(other.packed.len());
+            let shift = base_offset << 16;
+            for (k, span) in other.packed {
+                self.packed.insert(k, span + shift);
+            }
+            if !other.other.is_empty() {
+                self.other.reserve(other.other.len());
+                for (k, span) in other.other {
+                    self.other.insert(k, span + shift);
+                }
+            }
+            return;
+        }
+        for (k, span) in &other.packed {
+            let v = other.decode(*span);
+            let ks = format!("{}_{}_{}", k.0, k.1, k.2);
+            self.insert(&ks, v);
+        }
+        for (k, span) in &other.other {
+            self.insert(k, other.decode(*span));
+        }
+        for (k, v) in other.overflow {
+            self.insert(&k, &v);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -1524,75 +1743,151 @@ fn load_merged_sequences(
         return Ok(MergedSequences::default());
     }
 
+    let mut lines = LineReader::open(gene_data_file)?;
+    let has_header = match lines.next_line() {
+        None => false,
+        Some(line) => {
+            line?;
+            true
+        }
+    };
     let mut dna_index: crate::reference::fxhash::HashMap<String, u32> = Default::default();
     let mut entries: crate::reference::fxhash::HashMap<(usize, NodeIndex), u32> =
         Default::default();
     let mut max_member = 0usize;
     let mut found_count = 0usize;
 
-    let mut lines = LineReader::open(gene_data_file)?;
-    let mut line_number = 0usize;
-    while let Some(line) = lines.next_line() {
-        line_number += 1;
-        let line_number = line_number - 1;
-        if line_number == 0 {
-            continue;
+    if has_header {
+        let body_start = lines.position();
+        drop(lines);
+        let ranges = crate::line_reader::line_chunks(
+            gene_data_file,
+            body_start,
+            rayon::current_num_threads().min(4),
+        )?;
+        let packed_ref = &packed_ids;
+        let other_ref = &other_ids;
+        struct MergedChunk {
+            pool: Vec<String>,
+            rows: Vec<(Option<(u32, u32, u32)>, Option<String>, usize, NodeIndex, u32)>,
         }
-        let line = line?;
-        let fields: Vec<_> = line.splitn(7, ',').collect();
-        if fields.len() < 6 {
-            anyhow::bail!("Invalid gene metadata at line {}", line_number + 1);
-        }
-        let slot = if let Some(key) = crate::network::parse_packed_seq_id(fields[2]) {
-            packed_ids.get_mut(&key)
-        } else {
-            other_ids.get_mut(fields[2])
-        };
-        let Some((node, seen)) = slot else {
-            continue;
-        };
-        if *seen {
-            anyhow::bail!("Duplicate gene metadata for {}", fields[2]);
-        }
-        *seen = true;
-        found_count += 1;
-        let node = *node;
-        let member: usize = fields[2]
-            .split('_')
-            .next()
-            .context("Missing member in sequence ID")?
-            .parse()?;
-        if member > max_member {
-            max_member = member;
-        }
-        let key = (member, node);
-        match entries.entry(key) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let seq = fields[5];
-                let dna_id = if let Some(&id) = dna_index.get(seq) {
+        let chunks: Vec<Result<MergedChunk>> = ranges
+            .into_par_iter()
+            .map(|(start, end)| {
+                let mut local_index: crate::reference::fxhash::HashMap<String, u32> =
+                    Default::default();
+                let mut rows = Vec::new();
+                let mut reader = LineReader::open_range(gene_data_file, start, end)?;
+                while let Some(line) = reader.next_line() {
+                    let line = line?;
+                    let mut fields = [""; 7];
+                    let mut field_count = 0;
+                    for f in line.splitn(7, ',') {
+                        fields[field_count] = f;
+                        field_count += 1;
+                    }
+                    if field_count < 6 {
+                        anyhow::bail!("Invalid gene metadata in {}", gene_data_file);
+                    }
+                    let packed = crate::network::parse_packed_seq_id(fields[2]);
+                    let node = if let Some(key) = packed {
+                        packed_ref.get(&key).map(|&(n, _)| n)
+                    } else {
+                        other_ref.get(fields[2]).map(|&(n, _)| n)
+                    };
+                    let Some(node) = node else {
+                        continue;
+                    };
+                    let member: usize = if let Some((m, _, _)) = packed {
+                        m as usize
+                    } else {
+                        fields[2]
+                            .split('_')
+                            .next()
+                            .context("Missing member in sequence ID")?
+                            .parse()?
+                    };
+                    let seq = fields[5];
+                    let local_id = if let Some(&id) = local_index.get(seq) {
+                        id
+                    } else {
+                        let id = u32::try_from(local_index.len())
+                            .context("Too many unique merged DNA sequences")?;
+                        local_index.insert(seq.to_string(), id);
+                        id
+                    };
+                    rows.push((
+                        packed,
+                        if packed.is_some() {
+                            None
+                        } else {
+                            Some(fields[2].to_string())
+                        },
+                        member,
+                        node,
+                        local_id,
+                    ));
+                }
+                let mut pool = vec![String::new(); local_index.len()];
+                for (seq, id) in local_index {
+                    pool[id as usize] = seq;
+                }
+                Ok(MergedChunk { pool, rows })
+            })
+            .collect();
+
+        for chunk in chunks {
+            let chunk = chunk?;
+            let mut remap: Vec<u32> = Vec::with_capacity(chunk.pool.len());
+            for seq in chunk.pool {
+                let id = if let Some(&id) = dna_index.get(seq.as_str()) {
                     id
                 } else {
                     let id = u32::try_from(dna_index.len())
                         .context("Too many unique merged DNA sequences")?;
-                    dna_index.insert(seq.to_string(), id);
+                    dna_index.insert(seq, id);
                     id
                 };
-                entry.insert(dna_id);
+                remap.push(id);
             }
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let representative = graph[node]
-                    .dna
-                    .get(graph[node].max_len_id)
-                    .context("Missing merged-node representative")?;
-                let dna_id = if let Some(&id) = dna_index.get(representative.as_str()) {
-                    id
+            for (packed, other_id, member, node, local_id) in chunk.rows {
+                let slot = if let Some(key) = packed {
+                    packed_ids.get_mut(&key)
                 } else {
-                    let id = u32::try_from(dna_index.len())
-                        .context("Too many unique merged DNA sequences")?;
-                    dna_index.insert(representative.clone(), id);
-                    id
+                    other_ids.get_mut(other_id.as_deref().unwrap_or(""))
                 };
-                *entry.get_mut() = dna_id;
+                let Some((_, seen)) = slot else {
+                    continue;
+                };
+                if *seen {
+                    anyhow::bail!("Duplicate gene metadata for sequence in merged node");
+                }
+                *seen = true;
+                found_count += 1;
+                if member > max_member {
+                    max_member = member;
+                }
+                let key = (member, node);
+                match entries.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(remap[local_id as usize]);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        let representative = graph[node]
+                            .dna
+                            .get(graph[node].max_len_id)
+                            .context("Missing merged-node representative")?;
+                        let dna_id = if let Some(&id) = dna_index.get(representative.as_str()) {
+                            id
+                        } else {
+                            let id = u32::try_from(dna_index.len())
+                                .context("Too many unique merged DNA sequences")?;
+                            dna_index.insert(representative.clone(), id);
+                            id
+                        };
+                        *entry.get_mut() = dna_id;
+                    }
+                }
             }
         }
     }
@@ -2076,6 +2371,7 @@ mod tests {
                     &cache.get(query).unwrap(),
                     &contig,
                     &reverse,
+                    None,
                     prefix.len(),
                     prefix.len() + window.len(),
                     prop_match,
@@ -2678,4 +2974,48 @@ mod tests {
         assert_eq!(progress.position(), 2);
         Ok(())
     }
+}
+
+fn find_ambig_positions(bytes: &[u8]) -> Vec<usize> {
+    let mut pos = Vec::new();
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked above.
+        unsafe {
+            use std::arch::x86_64::*;
+            let v_mask = _mm256_set1_epi8(!0x20u8 as i8);
+            let va = _mm256_set1_epi8(b'A' as i8);
+            let vc = _mm256_set1_epi8(b'C' as i8);
+            let vg = _mm256_set1_epi8(b'G' as i8);
+            let vt = _mm256_set1_epi8(b'T' as i8);
+            while i + 32 <= bytes.len() {
+                let v = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
+                let up = _mm256_and_si256(v, v_mask);
+                let ok = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_cmpeq_epi8(up, va), _mm256_cmpeq_epi8(up, vc)),
+                    _mm256_or_si256(_mm256_cmpeq_epi8(up, vg), _mm256_cmpeq_epi8(up, vt)),
+                );
+                let mask = _mm256_movemask_epi8(ok) as u32;
+                if mask != u32::MAX {
+                    let mut bad = !mask;
+                    while bad != 0 {
+                        let bit = bad.trailing_zeros() as usize;
+                        if BASE_CODES[usize::from(bytes[i + bit])] >= 4 {
+                            pos.push(i + bit);
+                        }
+                        bad &= bad - 1;
+                    }
+                }
+                i += 32;
+            }
+        }
+    }
+    while i < bytes.len() {
+        if BASE_CODES[usize::from(bytes[i])] >= 4 {
+            pos.push(i);
+        }
+        i += 1;
+    }
+    pos
 }

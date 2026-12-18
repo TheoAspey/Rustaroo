@@ -5,7 +5,6 @@ use crate::network::{add_ordered_edge, ordered_edges, GeneEdge, GeneNode, Graph}
 use anyhow::{Context, Result};
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
-use std::collections::HashSet;
 
 pub(crate) fn next_creation_order(graph: &Graph<GeneNode, GeneEdge>) -> usize {
     graph
@@ -45,35 +44,89 @@ pub fn merge_node_cluster(
         }
     }
     cluster.sort_by_key(|&node| graph[node].size);
-    let cluster_set: HashSet<_> = cluster.iter().copied().collect();
+    // Validate before moving anything out, so a bad cluster leaves the graph
+    // untouched and reports the same first missing sequence as before.
+    let mut total_seq_ids = 0usize;
+    let mut total_lengths = 0usize;
+    for &node_idx in &cluster {
+        let node = &graph[node_idx];
+        total_seq_ids += node.seq_ids.len();
+        total_lengths += node.lengths.len();
+        for (index, centroid) in node.centroid.iter().enumerate() {
+            node.dna
+                .get(index)
+                .with_context(|| format!("Missing DNA sequence for centroid {}", centroid))?;
+            node.protein
+                .get(index)
+                .with_context(|| format!("Missing protein sequence for centroid {}", centroid))?;
+        }
+    }
+
+    let cluster_set: crate::reference::fxhash::HashSet<NodeIndex> =
+        cluster.iter().copied().collect();
     let mut merged = GeneNode::default();
-    let mut centroids = HashSet::new();
+    merged.lengths.reserve(total_lengths);
+
+    // Pre-pick the largest seq_ids set so we never rehash the biggest node's strings.
+    if let Some(&largest_seq_node) = cluster.iter().max_by_key(|&&n| graph[n].seq_ids.len()) {
+        merged.seq_ids = std::mem::take(&mut graph[largest_seq_node].seq_ids);
+        if total_seq_ids > merged.seq_ids.len() {
+            merged.seq_ids.reserve(total_seq_ids - merged.seq_ids.len());
+        }
+    }
+
+    let mut centroids: crate::reference::fxhash::HashSet<String> = Default::default();
     let mut extra_dna = Vec::new();
     let mut extra_protein = Vec::new();
 
+    // Deduplicate ';' tokens in order of first appearance without building a giant
+    // concatenated intermediate string when hundreds of paralog copies share one annotation.
+    let mut ann_out = String::new();
+    let mut ann_seen: crate::reference::fxhash::HashSet<String> = Default::default();
+    let mut last_ann: Option<String> = None;
+    let mut desc_out = String::new();
+    let mut desc_seen: crate::reference::fxhash::HashSet<String> = Default::default();
+    let mut last_desc: Option<String> = None;
+
+    // Every cluster node is removed below, so its data is moved, not cloned.
+    // Moves keep each collection's insertion order exactly as the clones did.
     for &node_idx in &cluster {
-        let node = &graph[node_idx];
+        let node = &mut graph[node_idx];
         merged.size += node.size;
-        merged.members.extend(node.members.iter());
-        merged.seq_ids.extend(node.seq_ids.iter().cloned());
-        merged.lengths.extend(node.lengths.iter());
-        for (index, centroid) in node.centroid.iter().enumerate() {
-            let dna = node
-                .dna
-                .get(index)
-                .with_context(|| format!("Missing DNA sequence for centroid {}", centroid))?;
-            let protein = node
-                .protein
-                .get(index)
-                .with_context(|| format!("Missing protein sequence for centroid {}", centroid))?;
-            if centroids.insert(centroid.as_str()) {
-                merged.centroid.push(centroid.clone());
-                merged.dna.push(dna.clone());
-                merged.protein.push(protein.clone());
+        // Small-to-large BTreeSet merge keeps O(N log N) across repeated merges.
+        if node.members.len() > merged.members.len() {
+            std::mem::swap(&mut merged.members, &mut node.members);
+        }
+        if node.members.len() == 1 {
+            if let Some(m) = node.members.pop_first() {
+                merged.members.insert(m);
+            }
+        } else {
+            merged.members.append(&mut node.members);
+        }
+        if !node.seq_ids.is_empty() {
+            merged.seq_ids.extend(node.seq_ids.drain());
+        }
+        merged.lengths.append(&mut node.lengths);
+        let centroid_count = node.centroid.len();
+        let mut dna = std::mem::take(&mut node.dna);
+        let mut protein = std::mem::take(&mut node.protein);
+        let node_extra_dna = dna.split_off(centroid_count);
+        let node_extra_protein = protein.split_off(centroid_count);
+        for ((centroid, dna), protein) in std::mem::take(&mut node.centroid)
+            .into_iter()
+            .zip(dna)
+            .zip(protein)
+        {
+            if !centroids.contains(centroid.as_str()) {
+                centroids.insert(centroid.clone());
+                merged.centroid.push(centroid);
+                merged.dna.push(dna);
+                merged.protein.push(protein);
             }
         }
-        extra_dna.extend(node.dna.iter().skip(node.centroid.len()).cloned());
-        extra_protein.extend(node.protein.iter().skip(node.centroid.len()).cloned());
+        extra_dna.extend(node_extra_dna);
+        extra_protein.extend(node_extra_protein);
 
         if node.has_end {
             merged.has_end = true;
@@ -82,20 +135,44 @@ pub fn merge_node_cluster(
             merged.paralog = true;
         }
 
-        merged.annotation.push(';');
-        merged.annotation.push_str(&node.annotation);
-        merged.description.push(';');
-        merged.description.push_str(&node.description);
+        if !node.annotation.is_empty()
+            && last_ann.as_deref() != Some(node.annotation.as_str())
+        {
+            for part in node.annotation.split(';') {
+                if !part.is_empty() && !ann_seen.contains(part) {
+                    ann_seen.insert(part.to_string());
+                    if !ann_out.is_empty() {
+                        ann_out.push(';');
+                    }
+                    ann_out.push_str(part);
+                }
+            }
+            last_ann = Some(std::mem::take(&mut node.annotation));
+        }
+        if !node.description.is_empty()
+            && last_desc.as_deref() != Some(node.description.as_str())
+        {
+            for part in node.description.split(';') {
+                if !part.is_empty() && !desc_seen.contains(part) {
+                    desc_seen.insert(part.to_string());
+                    if !desc_out.is_empty() {
+                        desc_out.push(';');
+                    }
+                    desc_out.push_str(part);
+                }
+            }
+            last_desc = Some(std::mem::take(&mut node.description));
+        }
         if node.long_centroid_id > merged.long_centroid_id {
-            merged.long_centroid_id.clone_from(&node.long_centroid_id);
+            merged.long_centroid_id = std::mem::take(&mut node.long_centroid_id);
         }
         merged.merged_dna |= node.merged_dna || !multi_centroid;
     }
 
     append_unique(&mut merged.dna, extra_dna);
     append_unique(&mut merged.protein, extra_protein);
-    merged.annotation = join_annotations(&merged.annotation);
-    merged.description = join_annotations(&merged.description);
+    merged.annotation = ann_out;
+    merged.description = desc_out;
     merged.size = merged.members.len();
     if !merged.dna.is_empty() {
         merged.max_len_id = merged
@@ -107,29 +184,56 @@ pub fn merge_node_cluster(
             .unwrap_or(0);
     }
 
-    // Collect edges to neighbors (not within cluster)
-    let mut neighbor_positions = std::collections::HashMap::<NodeIndex, usize>::new();
+    // Collect edges to neighbors (not within cluster) and track all incident edges
+    // so we can unlink them in reverse insertion order (O(1) head pops on StableGraph's
+    // adjacency lists instead of O(deg^2) tail scans during remove_node).
+    let mut neighbor_positions: crate::reference::fxhash::HashMap<NodeIndex, usize> =
+        Default::default();
     let mut neighbor_edges = Vec::<(NodeIndex, GeneEdge)>::new();
+    let mut edges_to_remove = Vec::<(u64, petgraph::graph::EdgeIndex)>::new();
     let mut adjacency = Vec::new();
 
     for &node_idx in &cluster {
         ordered_edges(graph, node_idx, &mut adjacency);
-        for &(_, edge, neighbor) in &adjacency {
+        for &(order, edge, neighbor) in &adjacency {
             if cluster_set.contains(&neighbor) {
+                if node_idx <= neighbor {
+                    edges_to_remove.push((order, edge));
+                }
                 continue;
             }
+            edges_to_remove.push((order, edge));
             match neighbor_positions.entry(neighbor) {
+                // External edges are removed with the cluster: move them.
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(neighbor_edges.len());
-                    neighbor_edges.push((neighbor, graph[edge].clone()));
+                    neighbor_edges.push((neighbor, std::mem::take(&mut graph[edge])));
                 }
                 std::collections::hash_map::Entry::Occupied(slot) => {
                     let data = &mut neighbor_edges[*slot.get()].1;
-                    data.members.extend(graph[edge].members.iter());
+                    let src = &mut graph[edge].members;
+                    if src.len() > data.members.len() {
+                        std::mem::swap(&mut data.members, src);
+                    }
+                    if src.len() == 1 {
+                        if let Some(m) = src.pop_first() {
+                            data.members.insert(m);
+                        }
+                    } else {
+                        data.members.append(src);
+                    }
                     data.size = data.members.len();
                 }
             }
         }
+    }
+
+    // Remove all cluster edges in descending insertion_order BEFORE adding new edges:
+    // StableGraph prepends new edges to each endpoint's linked list, so newest-first
+    // removal pops from the head of high-degree neighbors' lists in O(1) per edge.
+    edges_to_remove.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for &(_, edge) in &edges_to_remove {
+        graph.remove_edge(edge);
     }
 
     let actual_idx = graph.add_node(merged);
@@ -140,13 +244,15 @@ pub fn merge_node_cluster(
             add_ordered_edge(graph, actual_idx, neighbor, edge_data);
         }
     }
+    // All incident edges are already removed, so remove_node is O(1) and preserves
+    // the exact NodeIndex free-list order of stock Rustaroo.
     for &node_idx in &cluster {
         graph.remove_node(node_idx);
     }
 
     fn append_unique(values: &mut Vec<String>, extra: Vec<String>) {
         if !extra.is_empty() {
-            let mut seen: HashSet<_> = values.iter().collect();
+            let mut seen: crate::reference::fxhash::HashSet<&String> = values.iter().collect();
             let keep: Vec<_> = extra.iter().map(|value| seen.insert(value)).collect();
             values.extend(
                 extra
@@ -155,17 +261,6 @@ pub fn merge_node_cluster(
                     .filter_map(|(value, unique)| unique.then_some(value)),
             );
         }
-    }
-
-    fn join_annotations(value: &str) -> String {
-        let mut seen = HashSet::new();
-        value
-            .split(';')
-            .filter(|part| seen.insert(*part))
-            .collect::<Vec<_>>()
-            .join(";")
-            .trim_start_matches(';')
-            .to_string()
     }
 
     Ok(actual_idx)
@@ -283,6 +378,7 @@ fn connect_neighbours(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn test_delete_node() {

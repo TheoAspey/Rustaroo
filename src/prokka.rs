@@ -2,7 +2,6 @@
 //!
 
 use anyhow::{Context, Result};
-use bio::io::fasta;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Write;
@@ -21,6 +20,7 @@ pub struct GeneRecord {
     pub protein_sequence: String,
 }
 
+#[derive(Clone, Copy)]
 struct CdsPart<'a> {
     start: usize,
     end: usize,
@@ -34,7 +34,8 @@ pub(crate) struct GffCds<'a> {
     pub end: usize,
     pub strand: &'a str,
     attributes: &'a str,
-    parts: Vec<CdsPart<'a>>,
+    first_part: CdsPart<'a>,
+    extra_parts: Vec<CdsPart<'a>>,
 }
 
 fn attribute<'a>(attributes: &'a str, prefix: &str) -> Option<&'a str> {
@@ -45,17 +46,35 @@ fn attribute<'a>(attributes: &'a str, prefix: &str) -> Option<&'a str> {
 
 // GFF3 permits one discontinuous feature to occupy several rows with the same ID.
 pub(crate) fn gff_cds(section: &str, strict_columns: bool) -> Result<Vec<GffCds<'_>>> {
-    let mut features: Vec<GffCds<'_>> = Vec::new();
-    let mut by_id = HashMap::new();
-    for line in section.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
+    let est = section.len() / 220;
+    let mut features: Vec<GffCds<'_>> = Vec::with_capacity(est);
+    let mut by_id: crate::reference::fxhash::HashMap<&str, usize> =
+        crate::reference::fxhash::HashMap::with_capacity_and_hasher(est, Default::default());
+    let sb = section.as_bytes();
+    let mut pos = 0usize;
+    while pos < sb.len() {
+        let nl = memchr::memchr(b'\n', &sb[pos..]).map_or(sb.len(), |r| pos + r);
+        let line = section[pos..nl].trim();
+        pos = if nl < sb.len() { nl + 1 } else { sb.len() };
+        if line.is_empty() || line.as_bytes()[0] == b'#' {
             continue;
         }
-        let fields: Vec<_> = line.split('\t').collect();
-        if strict_columns && fields.len() != 9 {
+        let mut fields = [""; 9];
+        let mut iter = line.split('\t');
+        let mut count = 0usize;
+        while count < 9 {
+            match iter.next() {
+                Some(f) => {
+                    fields[count] = f;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        if strict_columns && (count != 9 || iter.next().is_some()) {
             anyhow::bail!("Invalid GFF annotation");
         }
-        if fields.len() < 9 || fields[2] != "CDS" {
+        if count < 9 || fields[2] != "CDS" {
             continue;
         }
         let start = fields[3].parse().context("Invalid GFF start coordinate")?;
@@ -77,10 +96,12 @@ pub(crate) fn gff_cds(section: &str, strict_columns: bool) -> Result<Vec<GffCds<
         if let Some(id) = id {
             let index = *by_id.entry(id).or_insert(features.len());
             if let Some(cds) = features.get_mut(index) {
+                let dup_coord = (cds.first_part.start, cds.first_part.end) == (start, end)
+                    || cds.extra_parts.iter().any(|p| (p.start, p.end) == (start, end));
                 if cds.seqid != fields[0]
                     || cds.strand != fields[6]
                     || attribute(cds.attributes, "Parent=") != attribute(fields[8], "Parent=")
-                    || cds.parts.iter().any(|p| (p.start, p.end) == (start, end))
+                    || dup_coord
                 {
                     anyhow::bail!(
                         "Duplicate GFF annotation ID {} with conflicting CDS rows",
@@ -89,7 +110,7 @@ pub(crate) fn gff_cds(section: &str, strict_columns: bool) -> Result<Vec<GffCds<
                 }
                 cds.start = cds.start.min(start);
                 cds.end = cds.end.max(end);
-                cds.parts.push(part);
+                cds.extra_parts.push(part);
                 continue;
             }
         }
@@ -100,15 +121,18 @@ pub(crate) fn gff_cds(section: &str, strict_columns: bool) -> Result<Vec<GffCds<
             end,
             strand: fields[6],
             attributes: fields[8],
-            parts: vec![part],
+            first_part: part,
+            extra_parts: Vec::new(),
         });
     }
     for cds in &mut features {
-        if cds.parts.len() > 1 {
-            cds.parts.sort_unstable_by_key(|part| part.start);
+        if !cds.extra_parts.is_empty() {
+            cds.extra_parts.push(cds.first_part);
+            cds.extra_parts.sort_unstable_by_key(|part| part.start);
             if cds.strand == "-" {
-                cds.parts.reverse();
+                cds.extra_parts.reverse();
             }
+            cds.first_part = cds.extra_parts.remove(0);
         }
     }
     Ok(features)
@@ -272,27 +296,36 @@ fn translate_str(dna: &str, table: usize) -> String {
 }
 
 /// Reverse complement a DNA sequence
+static COMPLEMENT_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = i as u8;
+        i += 1;
+    }
+    lut[b'A' as usize] = b'T';
+    lut[b'T' as usize] = b'A';
+    lut[b'C' as usize] = b'G';
+    lut[b'G' as usize] = b'C';
+    lut[b'a' as usize] = b't';
+    lut[b't' as usize] = b'a';
+    lut[b'c' as usize] = b'g';
+    lut[b'g' as usize] = b'c';
+    lut
+};
+
 pub fn reverse_complement(dna: &str) -> String {
     if !dna.is_ascii() {
         return reverse_complement_chars(dna);
     }
-    // Byte-level fast path; identical to the char-level version for ASCII.
-    let bytes: Vec<u8> = dna
-        .bytes()
-        .rev()
-        .map(|c| match c {
-            b'A' => b'T',
-            b'T' => b'A',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'a' => b't',
-            b't' => b'a',
-            b'c' => b'g',
-            b'g' => b'c',
-            _ => c,
-        })
-        .collect();
-    String::from_utf8(bytes).expect("reverse complement of ASCII is ASCII")
+    // Byte-level LUT fast path; identical to the char-level version for ASCII.
+    let src = dna.as_bytes();
+    let mut out = Vec::with_capacity(src.len());
+    for &b in src.iter().rev() {
+        out.push(COMPLEMENT_LUT[usize::from(b)]);
+    }
+    // SAFETY: input is ASCII and COMPLEMENT_LUT maps every ASCII byte to an ASCII byte.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 fn reverse_complement_chars(dna: &str) -> String {
@@ -338,52 +371,72 @@ pub fn get_gene_list(
     let content = std::fs::read_to_string(gff_file_name)
         .with_context(|| format!("Failed to read GFF file: {}", gff_file_name))?;
 
-    // Same as `content.replace(",", "")`, without the copy when there is
-    // nothing to remove.
-    let content = if memchr::memchr(b',', content.as_bytes()).is_some() {
-        content.replace(",", "")
-    } else {
-        content
-    };
     // Equivalent to splitting on "##FASTA" and requiring exactly two parts
-    // (the marker cannot overlap itself, so matches are the split points).
+    // (removing commas cannot create or destroy "##FASTA").
     let mut markers = memchr::memmem::find_iter(content.as_bytes(), b"##FASTA");
     let (Some(marker), None) = (markers.next(), markers.next()) else {
         anyhow::bail!("GFF file must have exactly one ##FASTA section");
     };
 
-    let gff_section = &content[..marker];
-    let fasta_section = &content[marker + "##FASTA".len()..];
+    let raw_gff = &content[..marker];
+    let raw_fasta = &content[marker + "##FASTA".len()..];
+    let gff_owned: std::borrow::Cow<'_, str> = if memchr::memchr(b',', raw_gff.as_bytes()).is_some() {
+        raw_gff.replace(',', "").into()
+    } else {
+        raw_gff.into()
+    };
+    let fasta_owned: std::borrow::Cow<'_, str> = if memchr::memchr(b',', raw_fasta.as_bytes()).is_some() {
+        raw_fasta.replace(',', "").into()
+    } else {
+        raw_fasta.into()
+    };
+    let gff_section: &str = &gff_owned;
+    let fasta_section: &str = &fasta_owned;
 
-    // Parse FASTA sequences
-    let mut sequences = HashMap::new();
-    let mut current_id = String::new();
-    let mut current_seq = String::new();
-
-    for line in fasta_section.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('>') {
-            if !current_id.is_empty() {
-                sequences.insert(
-                    std::mem::take(&mut current_id),
-                    std::mem::take(&mut current_seq),
-                );
+    // Parse FASTA sequences with preallocated buffers.
+    let mut sequences: crate::reference::fxhash::HashMap<String, String> = Default::default();
+    {
+        let fb = fasta_section.as_bytes();
+        let mut fpos = 0usize;
+        while let Some(rel) = memchr::memchr(b'>', &fb[fpos..]) {
+            let hdr_start = fpos + rel;
+            if hdr_start > fpos {
+                let line_start = memchr::memrchr(b'\n', &fb[..hdr_start]).map_or(0, |p| p + 1);
+                if fb[line_start..hdr_start].iter().any(|b| !b.is_ascii_whitespace()) {
+                    fpos = hdr_start + 1;
+                    continue;
+                }
             }
-            current_id = line[1..]
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_string();
-            current_seq = String::new();
-        } else {
-            current_seq.push_str(line);
+            let hdr_end = memchr::memchr(b'\n', &fb[hdr_start..]).map_or(fb.len(), |r| hdr_start + r);
+            let hdr = &fasta_section[hdr_start + 1..hdr_end];
+            let id = hdr.split_whitespace().next().unwrap_or("").to_string();
+            let seq_start = if hdr_end < fb.len() { hdr_end + 1 } else { fb.len() };
+            let mut seq_end = fb.len();
+            let mut scan = seq_start;
+            while let Some(r2) = memchr::memchr(b'>', &fb[scan..]) {
+                let cand = scan + r2;
+                let ls = memchr::memrchr(b'\n', &fb[seq_start..cand]).map_or(seq_start, |p| seq_start + p + 1);
+                if fb[ls..cand].iter().all(|b| b.is_ascii_whitespace()) {
+                    seq_end = ls;
+                    break;
+                }
+                scan = cand + 1;
+            }
+            if !id.is_empty() {
+                let raw = &fb[seq_start..seq_end];
+                let mut seq_bytes = Vec::with_capacity(raw.len());
+                let mut p = 0usize;
+                while p < raw.len() {
+                    let nl = memchr::memchr(b'\n', &raw[p..]).map_or(raw.len(), |r| p + r);
+                    seq_bytes.extend_from_slice(raw[p..nl].trim_ascii());
+                    p = if nl < raw.len() { nl + 1 } else { raw.len() };
+                }
+                // SAFETY: fasta_section is valid UTF-8 and we only stripped ASCII whitespace.
+                let seq = unsafe { String::from_utf8_unchecked(seq_bytes) };
+                sequences.insert(id, seq);
+            }
+            fpos = seq_end;
         }
-    }
-    if !current_id.is_empty() {
-        sequences.insert(current_id, current_seq);
     }
 
     // Parse GFF entries
@@ -392,7 +445,7 @@ pub fn get_gene_list(
 
     for cds in gff_cds(gff_section, false)? {
         let (seqid, start, end) = (cds.seqid, cds.start, cds.end);
-        if cds.parts[0].phase != "0" {
+        if cds.first_part.phase != "0" {
             if filter_seqs {
                 continue;
             } else {
@@ -444,7 +497,7 @@ pub fn get_gene_list(
         }
         let mut gene_seq = String::new();
         let mut valid_phase = true;
-        for part in &cds.parts {
+        for part in std::iter::once(&cds.first_part).chain(cds.extra_parts.iter()) {
             // Internal phases describe the codon crossing a junction; its bases
             // are retained, including any overlap specified by a frameshift CDS.
             let expected_phase = ["0", "2", "1"][gene_seq.len() % 3];
@@ -538,31 +591,39 @@ pub fn output_files(
     csv_file: &str,
     gff_filename: &str,
 ) -> Result<()> {
-    // Write protein sequences
+    // Write protein sequences directly without per-record heap allocations
     {
-        let file = File::create(prot_file)?;
-        let mut writer = fasta::Writer::new(file);
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, File::create(prot_file)?);
         for record in protein_list {
-            let fasta_record =
-                fasta::Record::with_attrs(&record.id, None, record.protein_sequence.as_bytes());
-            writer.write_record(&fasta_record)?;
+            writer.write_all(b">")?;
+            writer.write_all(record.id.as_bytes())?;
+            writer.write_all(b"
+")?;
+            writer.write_all(record.protein_sequence.as_bytes())?;
+            writer.write_all(b"
+")?;
         }
+        writer.flush()?;
     }
 
-    // Write DNA sequences
+    // Write DNA sequences directly without per-record heap allocations
     {
-        let file = File::create(dna_file)?;
-        let mut writer = fasta::Writer::new(file);
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, File::create(dna_file)?);
         for record in protein_list {
-            let fasta_record =
-                fasta::Record::with_attrs(&record.id, None, record.dna_sequence.as_bytes());
-            writer.write_record(&fasta_record)?;
+            writer.write_all(b">")?;
+            writer.write_all(record.id.as_bytes())?;
+            writer.write_all(b"
+")?;
+            writer.write_all(record.dna_sequence.as_bytes())?;
+            writer.write_all(b"
+")?;
         }
+        writer.flush()?;
     }
 
     // Write CSV metadata
     {
-        let mut file = std::io::BufWriter::new(File::create(csv_file)?);
+        let mut file = std::io::BufWriter::with_capacity(256 * 1024, File::create(csv_file)?);
         writeln!(
             file,
             "gff_file,scaffold_name,clustering_id,annotation_id,prot_sequence,dna_sequence,gene_name,description"

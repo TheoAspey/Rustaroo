@@ -306,7 +306,6 @@ fn build_network(
     let (seq_to_cluster, cluster_centroids, paralogs) = parse_cluster_file(cluster_file)?;
     let cluster_data = load_cluster_data(data_file, &cluster_centroids, &seq_to_cluster)?;
 
-    let mut lines = LineReader::open(prot_seq_file)?;
     let mut builder = GraphBuilder::new(
         &seq_to_cluster,
         &cluster_centroids,
@@ -315,11 +314,79 @@ fn build_network(
         all_dna,
     )?;
     builder.defer_copies = defer_copies;
-    while let Some(line) = lines.next_line() {
-        let line = line?;
-        if let Some(rest) = line.strip_prefix('>') {
-            let id = rest.split_whitespace().next().unwrap_or("");
-            builder.push_seq_id(id)?;
+    {
+        use std::io::Read;
+        let mut file = File::open(prot_seq_file)?;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut carry = Vec::new();
+        let mut at_line_start = true;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                if !carry.is_empty() {
+                    if let Some(rest) = carry.strip_prefix(b">") {
+                        let end = rest
+                            .iter()
+                            .position(|b| b.is_ascii_whitespace())
+                            .unwrap_or(rest.len());
+                        let id = std::str::from_utf8(&rest[..end])?;
+                        builder.push_seq_id(id)?;
+                    }
+                }
+                break;
+            }
+            let chunk = &buf[..n];
+            let mut pos = 0usize;
+            if !carry.is_empty() {
+                if let Some(nl) = memchr::memchr(b'\n', chunk) {
+                    carry.extend_from_slice(&chunk[..nl]);
+                    if let Some(rest) = carry.strip_prefix(b">") {
+                        let end = rest
+                            .iter()
+                            .position(|b| b.is_ascii_whitespace())
+                            .unwrap_or(rest.len());
+                        let id = std::str::from_utf8(&rest[..end])?;
+                        builder.push_seq_id(id)?;
+                    }
+                    carry.clear();
+                    pos = nl + 1;
+                    at_line_start = true;
+                } else {
+                    carry.extend_from_slice(chunk);
+                    continue;
+                }
+            }
+            while pos < n {
+                if at_line_start && chunk[pos] == b'>' {
+                    if let Some(rel_nl) = memchr::memchr(b'\n', &chunk[pos..]) {
+                        let header = &chunk[pos + 1..pos + rel_nl];
+                        let end = header
+                            .iter()
+                            .position(|b| b.is_ascii_whitespace())
+                            .unwrap_or(header.len());
+                        let id = std::str::from_utf8(&header[..end])?;
+                        builder.push_seq_id(id)?;
+                        pos += rel_nl + 1;
+                        at_line_start = true;
+                    } else {
+                        carry.extend_from_slice(&chunk[pos..]);
+                        at_line_start = false;
+                        break;
+                    }
+                } else if let Some(rel_gt) = memchr::memchr(b'>', &chunk[pos..]) {
+                    let gt = pos + rel_gt;
+                    if gt > 0 && chunk[gt - 1] == b'\n' {
+                        pos = gt;
+                        at_line_start = true;
+                    } else {
+                        pos = gt + 1;
+                        at_line_start = false;
+                    }
+                } else {
+                    at_line_start = chunk[n - 1] == b'\n';
+                    break;
+                }
+            }
         }
     }
     Ok(builder.finish())
@@ -387,15 +454,20 @@ fn parse_cluster_file(
                 }
                 active_cluster = Some(current_cluster);
             }
-        } else if let Some((_, after)) = line.split_once('>') {
-            // Sequence in cluster. `after` up to the next '>' is the second
-            // piece of `line.split('>')`, which always exists here.
+        } else if let Some(gt) = memchr::memchr(b'>', line.as_bytes()) {
             if active_cluster.is_none() {
                 seen_clusters.insert(current_cluster);
                 active_cluster = Some(current_cluster);
             }
-            let second = after.split('>').next().unwrap_or("");
-            let seq_id = second.split("...").next().unwrap_or("");
+            let after = &line[gt + 1..];
+            let second = match memchr::memchr(b'>', after.as_bytes()) {
+                Some(end) => &after[..end],
+                None => after,
+            };
+            let seq_id = match memchr::memmem::find(second.as_bytes(), b"...") {
+                Some(end) => &second[..end],
+                None => second,
+            };
             seq_to_cluster.insert(seq_id, current_cluster);
 
             if !paralogs.contains(&current_cluster) {
@@ -456,7 +528,7 @@ fn load_cluster_data(
     let mut lines = LineReader::open(data_file)
         .with_context(|| format!("Failed to open data file: {}", data_file))?;
 
-    let centroid_ids: HashSet<_> = cluster_centroids.values().cloned().collect();
+    let centroid_ids: crate::reference::fxhash::HashSet<&str> = cluster_centroids.values().map(String::as_str).collect();
     let mut cluster_data = HashMap::new();
 
     // The header (first line) decides the schema; the remaining lines are
@@ -485,8 +557,14 @@ fn load_cluster_data(
                             Ok(line) => line,
                             Err(error) => return (found, Some(error)),
                         };
-                        // Only the first eight fields are read; "at least seven
-                        // fields" is the same test on the first eight.
+                        let lb = line.as_bytes();
+                        let mut commas = memchr::memchr_iter(b',', lb);
+                        let (Some(_), Some(c2), Some(c3)) = (commas.next(), commas.next(), commas.next()) else {
+                            continue;
+                        };
+                        if !centroid_ids.contains(&line[c2 + 1..c3]) {
+                            continue;
+                        }
                         let mut fields = [""; 8];
                         let mut count = 0;
                         for field in line.split(',').take(8) {
@@ -496,7 +574,7 @@ fn load_cluster_data(
                         let fields = &fields[..count];
                         if fields.len() >= 7 {
                             let seq_id = fields[2];
-                            if centroid_ids.contains(seq_id) {
+                            if true {
                                 if let Some(cluster) = seq_to_cluster.get(seq_id) {
                                     found.push((
                                         cluster,
@@ -565,16 +643,18 @@ pub fn load_sequence_ids(fasta_file: &str) -> Result<Vec<String>> {
 struct GraphBuilder<'a> {
     seq_to_cluster: &'a CompactClusterMap,
     cluster_centroids: &'a HashMap<usize, String>,
-    cluster_to_centroid_idx: HashMap<usize, u32>,
+    cluster_to_centroid_idx: Vec<u32>,
+    cluster_is_paralog: Vec<bool>,
     cluster_data: &'a HashMap<usize, ClusterData>,
-    paralogs: &'a HashSet<usize>,
+    cluster_data_dense: Vec<Option<&'a ClusterData>>,
     all_dna: bool,
     defer_copies: bool,
     graph: Graph<GeneNode, GeneEdge>,
     centroid_context: HashMap<String, Vec<(NodeIndex, usize)>>,
     seqid_to_centroid: CompactCentroidMap,
     node_map: HashMap<usize, NodeIndex>,
-    edge_index: HashMap<(NodeIndex, NodeIndex), EdgeIndex>,
+    node_map_dense: Vec<NodeIndex>,
+    edge_index: crate::reference::fxhash::HashMap<(NodeIndex, NodeIndex), EdgeIndex>,
     prev: Option<NodeIndex>,
     previous_location: Option<(usize, usize)>,
     next_paralog_id: usize,
@@ -588,12 +668,29 @@ impl<'a> GraphBuilder<'a> {
         paralogs: &'a HashSet<usize>,
         all_dna: bool,
     ) -> Result<Self> {
+        let max_cluster = cluster_centroids
+            .keys()
+            .chain(paralogs.iter())
+            .copied()
+            .max()
+            .map_or(0, |m| m + 1);
+        let dense_len = max_cluster;
         let mut centroids = Vec::with_capacity(cluster_centroids.len());
-        let mut cluster_to_centroid_idx = HashMap::with_capacity(cluster_centroids.len());
+        let mut cluster_to_centroid_idx = vec![u32::MAX; dense_len];
         for (&cluster, centroid) in cluster_centroids {
             let idx = u32::try_from(centroids.len()).context("Too many CD-HIT clusters")?;
             centroids.push(centroid.clone());
-            cluster_to_centroid_idx.insert(cluster, idx);
+            cluster_to_centroid_idx[cluster] = idx;
+        }
+        let mut cluster_is_paralog = vec![false; dense_len];
+        for &c in paralogs {
+            cluster_is_paralog[c] = true;
+        }
+        let mut cluster_data_dense: Vec<Option<&'a ClusterData>> = vec![None; dense_len];
+        for (&c, d) in cluster_data {
+            if c < cluster_data_dense.len() {
+                cluster_data_dense[c] = Some(d);
+            }
         }
         let seqid_to_centroid = CompactCentroidMap {
             centroids,
@@ -606,19 +703,25 @@ impl<'a> GraphBuilder<'a> {
         // Panaroo keeps the CD-HIT cluster ID for regular nodes and numbers
         // paralog occurrences after the cluster IDs, in encounter order.
         let next_paralog_id = cluster_centroids.keys().max().map_or(0, |id| id + 2);
+        let node_map_dense = vec![NodeIndex::end(); dense_len];
         Ok(Self {
             seq_to_cluster,
             cluster_centroids,
             cluster_to_centroid_idx,
+            cluster_is_paralog,
             cluster_data,
-            paralogs,
+            cluster_data_dense,
             all_dna,
             defer_copies: false,
-            graph: Graph::default(),
+            graph: Graph::with_capacity(cluster_centroids.len(), cluster_centroids.len() * 2),
             centroid_context: HashMap::new(),
             seqid_to_centroid,
             node_map: HashMap::new(),
-            edge_index: HashMap::new(),
+            node_map_dense,
+            edge_index: crate::reference::fxhash::HashMap::with_capacity_and_hasher(
+                cluster_centroids.len() * 2,
+                Default::default(),
+            ),
             prev: None,
             previous_location: None,
             next_paralog_id,
@@ -626,27 +729,54 @@ impl<'a> GraphBuilder<'a> {
     }
 
     fn push_seq_id(&mut self, seq_id: &str) -> Result<()> {
-        let current_cluster = match self.seq_to_cluster.get(seq_id) {
-            Some(c) => c,
-            None => return Ok(()),
+        let packed = parse_packed_seq_id(seq_id);
+        let current_cluster = match packed {
+            Some(key) => match self.seq_to_cluster.packed.get(&key) {
+                Some(&c) => c as usize,
+                None => return Ok(()),
+            },
+            None => match self.seq_to_cluster.other.get(seq_id) {
+                Some(&c) => c,
+                None => return Ok(()),
+            },
         };
 
-        let centroid_idx = match self.cluster_to_centroid_idx.get(&current_cluster) {
-            Some(&idx) => idx,
-            None => return Ok(()),
+        let centroid_idx = if current_cluster < self.cluster_to_centroid_idx.len() {
+            let idx = self.cluster_to_centroid_idx[current_cluster];
+            if idx == u32::MAX {
+                return Ok(());
+            }
+            idx
+        } else {
+            return Ok(());
         };
-        let centroid = &self.cluster_centroids[&current_cluster];
+        let centroid = &self.seqid_to_centroid.centroids[centroid_idx as usize];
 
-        self.seqid_to_centroid.insert_indexed(seq_id, centroid_idx);
+        if let Some(key) = packed {
+            self.seqid_to_centroid.packed.insert(key, centroid_idx);
+        } else {
+            self.seqid_to_centroid
+                .other
+                .insert(seq_id.to_string(), centroid_idx);
+        }
 
-        let mut parts = seq_id.split('_');
-        let genome_id: usize = parts.next().unwrap_or("").parse().unwrap_or(0);
-        let scaffold = parts
-            .next()
-            .context("Sequence ID is missing its scaffold index")?
-            .parse::<usize>()?;
+        let (genome_id, scaffold) = if let Some((g, s, _)) = packed {
+            (g as usize, s as usize)
+        } else {
+            let mut parts = seq_id.split('_');
+            let genome_id: usize = parts.next().unwrap_or("").parse().unwrap_or(0);
+            let scaffold = parts
+                .next()
+                .context("Sequence ID is missing its scaffold index")?
+                .parse::<usize>()?;
+            (genome_id, scaffold)
+        };
         let is_contig_start = self.previous_location != Some((genome_id, scaffold));
         self.previous_location = Some((genome_id, scaffold));
+
+        let is_paralog = self.cluster_is_paralog[current_cluster];
+        let existing_node = self.node_map_dense[current_cluster];
+        let has_node = existing_node != NodeIndex::end();
 
         if is_contig_start {
             // Start of a contig
@@ -654,16 +784,14 @@ impl<'a> GraphBuilder<'a> {
                 self.graph[p].has_end = true;
             }
 
-            if self.node_map.contains_key(&current_cluster)
-                && !self.paralogs.contains(&current_cluster)
-            {
+            if has_node && !is_paralog {
                 // Existing non-paralog node
-                let node_idx = self.node_map[&current_cluster];
+                let node_idx = existing_node;
                 self.graph[node_idx].size += 1;
                 self.graph[node_idx].members.insert(genome_id);
                 self.graph[node_idx].seq_ids.insert(seq_id.to_string());
                 self.graph[node_idx].has_end = true;
-                if let Some(data) = self.cluster_data.get(&current_cluster) {
+                if let Some(data) = self.cluster_data_dense[current_cluster] {
                     self.graph[node_idx].lengths.push(data.dna_sequence.len());
                     if self.all_dna {
                         self.graph[node_idx].dna.push(data.dna_sequence.clone());
@@ -672,7 +800,6 @@ impl<'a> GraphBuilder<'a> {
                 self.prev = Some(node_idx);
             } else {
                 // New node (or paralog)
-                let is_paralog = self.paralogs.contains(&current_cluster);
                 let node_idx = add_node(
                     &mut self.graph,
                     &mut self.node_map,
@@ -685,8 +812,9 @@ impl<'a> GraphBuilder<'a> {
                     true,
                     self.defer_copies && is_paralog && self.centroid_context.contains_key(centroid),
                 )?;
-
-                if is_paralog {
+                if !is_paralog {
+                    self.node_map_dense[current_cluster] = node_idx;
+                } else {
                     self.graph[node_idx].creation_order = self.next_paralog_id;
                     self.next_paralog_id += 1;
                     self.centroid_context
@@ -698,8 +826,6 @@ impl<'a> GraphBuilder<'a> {
             }
         } else {
             // Middle of contig
-            let is_paralog = self.paralogs.contains(&current_cluster);
-
             if is_paralog {
                 // Create new paralog node
                 let node_idx = add_node(
@@ -735,7 +861,7 @@ impl<'a> GraphBuilder<'a> {
                     add_indexed_edge(&mut self.graph, &mut self.edge_index, p, node_idx, edge);
                 }
                 self.prev = Some(node_idx);
-            } else if !self.node_map.contains_key(&current_cluster) {
+            } else if !has_node {
                 let node_idx = add_node(
                     &mut self.graph,
                     &mut self.node_map,
@@ -748,6 +874,7 @@ impl<'a> GraphBuilder<'a> {
                     false,
                     false,
                 )?;
+                self.node_map_dense[current_cluster] = node_idx;
 
                 if let Some(p) = self.prev {
                     let edge = GeneEdge {
@@ -763,12 +890,12 @@ impl<'a> GraphBuilder<'a> {
                 }
                 self.prev = Some(node_idx);
             } else {
-                let node_idx = self.node_map[&current_cluster];
+                let node_idx = existing_node;
                 self.graph[node_idx].size += 1;
                 self.graph[node_idx].members.insert(genome_id);
                 self.graph[node_idx].seq_ids.insert(seq_id.to_string());
 
-                if let Some(data) = self.cluster_data.get(&current_cluster) {
+                if let Some(data) = self.cluster_data_dense[current_cluster] {
                     self.graph[node_idx].lengths.push(data.dna_sequence.len());
                     if self.all_dna {
                         self.graph[node_idx].dna.push(data.dna_sequence.clone());
@@ -806,8 +933,8 @@ impl<'a> GraphBuilder<'a> {
     }
 }
 
-fn indexed_edge(
-    index: &HashMap<(NodeIndex, NodeIndex), EdgeIndex>,
+fn indexed_edge<S: std::hash::BuildHasher>(
+    index: &HashMap<(NodeIndex, NodeIndex), EdgeIndex, S>,
     first: NodeIndex,
     second: NodeIndex,
 ) -> Option<EdgeIndex> {
@@ -817,9 +944,9 @@ fn indexed_edge(
         .copied()
 }
 
-fn add_indexed_edge(
+fn add_indexed_edge<S: std::hash::BuildHasher>(
     graph: &mut Graph<GeneNode, GeneEdge>,
-    index: &mut HashMap<(NodeIndex, NodeIndex), EdgeIndex>,
+    index: &mut HashMap<(NodeIndex, NodeIndex), EdgeIndex, S>,
     first: NodeIndex,
     second: NodeIndex,
     edge: GeneEdge,

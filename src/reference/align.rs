@@ -701,7 +701,54 @@ fn fit_with_keyed(
     }
 }
 
-fn place(short: &[u8], long: &[u8], diagonal: isize) -> Option<Fit> {
+/// Exact fast-path check for a single diagonal when only identity/coverage
+/// thresholds matter (used by fusion screening when a candidate has one diagonal).
+pub(crate) fn place_meets(
+    short: &[u8],
+    long: &[u8],
+    diagonal: isize,
+    min_identity: f64,
+    min_coverage: f64,
+) -> bool {
+    let short_len = short.len();
+    let long_len = long.len();
+    let i_start = if diagonal < 0 { (-diagonal) as usize } else { 0 };
+    let i_end = short_len.min(if diagonal >= 0 {
+        long_len.saturating_sub(diagonal as usize)
+    } else {
+        long_len.saturating_add((-diagonal) as usize)
+    });
+    if i_start >= i_end {
+        return false;
+    }
+    let compared = i_end - i_start;
+    if (compared as f64 / short_len as f64) < min_coverage {
+        return false;
+    }
+    let j_start = (i_start as isize + diagonal) as usize;
+    let s_slice = &short[i_start..i_end];
+    let l_slice = &long[j_start..j_start + compared];
+    let mut min_matches = (min_identity * short_len as f64).floor() as usize;
+    while min_matches <= short_len && (min_matches as f64 / short_len as f64) < min_identity {
+        min_matches += 1;
+    }
+    if min_matches > compared {
+        return false;
+    }
+    let max_mismatches = compared - min_matches;
+    let mut mismatches = 0usize;
+    for (&a, &b) in s_slice.iter().zip(l_slice.iter()) {
+        if a != b {
+            mismatches += 1;
+            if mismatches > max_mismatches {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn place(short: &[u8], long: &[u8], diagonal: isize) -> Option<Fit> {
     let mut matches = 0usize;
     let mut compared = 0usize;
     for i in 0..short.len() {

@@ -8,6 +8,7 @@ use crate::network::{GeneEdge, GeneNode};
 use anyhow::{Context, Result};
 use petgraph::graph::NodeIndex;
 use petgraph::visit::{IntoEdgeReferences, IntoNodeIdentifiers};
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -35,7 +36,7 @@ impl StringLookup for crate::find_missing::AnnotationIds {
 }
 
 /// Generate Roary-style gene presence/absence CSV
-pub fn generate_roary_gene_presence_absence<M: StringLookup>(
+pub fn generate_roary_gene_presence_absence<M: StringLookup + Sync>(
     graph: &Graph<GeneNode, GeneEdge>,
     mems_to_isolates: &HashMap<usize, String>,
     orig_ids: &M,
@@ -167,89 +168,107 @@ pub fn generate_roary_gene_presence_absence<M: StringLookup>(
     // Stable descending sort by isolate count preserves node order on ties.
     order.sort_by(|a, b| b.0.cmp(&a.0));
 
-    // Pass 2: stream one family row at a time using a single reusable row buffer.
-    let mut pres_abs = vec![String::new(); isolates.len()];
-    let mut touched = Vec::with_capacity(isolates.len());
-    let mut csv_cells = Vec::new();
-    let mut binary_cells = b"\t0".repeat(isolates.len());
-    if isolates.is_empty() {
-        binary_cells.push(b'\t');
-    }
-    binary_cells.push(b'\n');
-
-    for (_size, frag, node_idx) in order {
-        let node = &graph[node_idx];
-        let gene_name = &family_names[&node_idx];
-
-        seq_ids.clear();
-        seq_ids.extend(node.seq_ids.iter().map(String::as_str));
-        seq_ids.sort_unstable();
-
-        for &seq_id in &seq_ids {
-            let (member, _) = seq_id
-                .split_once('_')
-                .expect("clustering ID validated in pass 1");
-            let member: usize = member.parse().expect("genome ID validated in pass 1");
-            let idx = mems_to_index[&member];
-            let id = orig_ids.get_str(seq_id).unwrap_or(seq_id);
-            let slot = &mut pres_abs[idx];
-            if slot.is_empty() {
-                if !id.is_empty() {
-                    touched.push(idx);
-                    slot.push_str(id);
+    // Pass 2: format row batches in parallel and stream in exact order.
+    let n_isolates = isolates.len();
+    for batch in order.chunks(2048) {
+        let chunks: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = batch
+            .par_chunks(256)
+            .map(|rows| {
+                let mut roary_buf = Vec::with_capacity(rows.len() * (128 + n_isolates * 4));
+                let mut csv_buf = Vec::with_capacity(rows.len() * (64 + n_isolates * 4));
+                let mut rtab_buf = Vec::with_capacity(rows.len() * (32 + n_isolates * 2));
+                let mut pres_abs = vec![String::new(); n_isolates];
+                let mut touched = Vec::with_capacity(n_isolates);
+                let mut csv_cells = Vec::new();
+                let mut seq_ids_local: Vec<&str> = Vec::new();
+                let mut binary_cells = b"\t0".repeat(n_isolates);
+                if n_isolates == 0 {
+                    binary_cells.push(b'\t');
                 }
-            } else {
-                slot.push(';');
-                slot.push_str(id);
-            }
-        }
+                binary_cells.push(b'\n');
 
-        let avg_seqs = node.seq_ids.len() as f64 / node.size.max(1) as f64;
-        let min_len = *node.lengths.iter().min().unwrap_or(&0);
-        let max_len = *node.lengths.iter().max().unwrap_or(&0);
-        let avg_len = if !node.lengths.is_empty() {
-            node.lengths.iter().sum::<usize>() as f64 / node.lengths.len() as f64
-        } else {
-            0.0
-        };
+                for &(_size, frag, node_idx) in rows {
+                    let node = &graph[node_idx];
+                    let gene_name = &family_names[&node_idx];
 
-        write!(
-            roary_file,
-            "{},{},{},{},{},{:.2},{},1,,,,{},{},{:.1}",
-            gene_name,
-            node.annotation,
-            node.description,
-            node.size,
-            node.seq_ids.len(),
-            avg_seqs,
-            frag,
-            min_len,
-            max_len,
-            avg_len,
-        )?;
-        csv_cells.clear();
-        for cell in &pres_abs {
-            csv_cells.push(b',');
-            csv_cells.extend_from_slice(cell.as_bytes());
-        }
-        csv_cells.push(b'\n');
-        roary_file.write_all(&csv_cells)?;
+                    seq_ids_local.clear();
+                    seq_ids_local.extend(node.seq_ids.iter().map(String::as_str));
+                    seq_ids_local.sort_unstable();
 
-        write!(
-            csv_file,
-            "{},{},{}",
-            gene_name, node.annotation, node.description
-        )?;
-        csv_file.write_all(&csv_cells)?;
+                    for &seq_id in &seq_ids_local {
+                        let (member, _) = seq_id
+                            .split_once('_')
+                            .expect("clustering ID validated in pass 1");
+                        let member: usize = member.parse().expect("genome ID validated in pass 1");
+                        let idx = mems_to_index[&member];
+                        let id = orig_ids.get_str(seq_id).unwrap_or(seq_id);
+                        let slot = &mut pres_abs[idx];
+                        if slot.is_empty() {
+                            if !id.is_empty() {
+                                touched.push(idx);
+                                slot.push_str(id);
+                            }
+                        } else {
+                            slot.push(';');
+                            slot.push_str(id);
+                        }
+                    }
 
-        rtab_file.write_all(gene_name.as_bytes())?;
-        for &idx in &touched {
-            binary_cells[2 * idx + 1] = b'1';
-        }
-        rtab_file.write_all(&binary_cells)?;
-        for idx in touched.drain(..) {
-            binary_cells[2 * idx + 1] = b'0';
-            pres_abs[idx].clear();
+                    let avg_seqs = node.seq_ids.len() as f64 / node.size.max(1) as f64;
+                    let min_len = *node.lengths.iter().min().unwrap_or(&0);
+                    let max_len = *node.lengths.iter().max().unwrap_or(&0);
+                    let avg_len = if !node.lengths.is_empty() {
+                        node.lengths.iter().sum::<usize>() as f64 / node.lengths.len() as f64
+                    } else {
+                        0.0
+                    };
+
+                    let _ = write!(
+                        roary_buf,
+                        "{},{},{},{},{},{:.2},{},1,,,,{},{},{:.1}",
+                        gene_name,
+                        node.annotation,
+                        node.description,
+                        node.size,
+                        node.seq_ids.len(),
+                        avg_seqs,
+                        frag,
+                        min_len,
+                        max_len,
+                        avg_len,
+                    );
+                    csv_cells.clear();
+                    for cell in &pres_abs {
+                        csv_cells.push(b',');
+                        csv_cells.extend_from_slice(cell.as_bytes());
+                    }
+                    csv_cells.push(b'\n');
+                    roary_buf.extend_from_slice(&csv_cells);
+
+                    let _ = write!(
+                        csv_buf,
+                        "{},{},{}",
+                        gene_name, node.annotation, node.description
+                    );
+                    csv_buf.extend_from_slice(&csv_cells);
+
+                    rtab_buf.extend_from_slice(gene_name.as_bytes());
+                    for &idx in &touched {
+                        binary_cells[2 * idx + 1] = b'1';
+                    }
+                    rtab_buf.extend_from_slice(&binary_cells);
+                    for idx in touched.drain(..) {
+                        binary_cells[2 * idx + 1] = b'0';
+                        pres_abs[idx].clear();
+                    }
+                }
+                (roary_buf, csv_buf, rtab_buf)
+            })
+            .collect();
+        for (roary_buf, csv_buf, rtab_buf) in chunks {
+            roary_file.write_all(&roary_buf)?;
+            csv_file.write_all(&csv_buf)?;
+            rtab_file.write_all(&rtab_buf)?;
         }
     }
 
@@ -347,74 +366,142 @@ pub fn generate_common_struct_presence_absence(
 /// the characters of a bare string. Centroids, DNA, and protein are one
 /// semicolon-joined string each, because the merger calls `.split(";")`
 /// on them. Members, sequence IDs, and lengths stay lists.
+fn write_escaped_gml(file: &mut impl Write, s: &str) -> Result<()> {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'&' | b'"' | b'\r' | b'\n') || b >= 0x80 {
+            if start < i {
+                file.write_all(&bytes[start..i])?;
+            }
+            if b < 0x80 {
+                write!(file, "&#{};", b as u32)?;
+                start = i + 1;
+            } else {
+                // Multi-byte UTF-8: fall back to char-level escaping for the remainder.
+                for ch in s[i..].chars() {
+                    if matches!(ch, '&' | '"' | '\r' | '\n') || !ch.is_ascii() {
+                        write!(file, "&#{};", ch as u32)?;
+                    } else {
+                        file.write_all(&[ch as u8])?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    if start < bytes.len() {
+        file.write_all(&bytes[start..])?;
+    }
+    Ok(())
+}
+
 pub fn write_gml(
     graph: &Graph<GeneNode, GeneEdge>,
     isolate_names: &[impl AsRef<str>],
     output_path: &str,
 ) -> Result<()> {
-    let mut file = BufWriter::new(File::create(output_path)?);
+    let mut file = BufWriter::with_capacity(1024 * 1024, File::create(output_path)?);
 
     writeln!(file, "graph [")?;
     writeln!(file, "  directed 0")?;
     write_gml_string_list(&mut file, "  ", "isolateNames", isolate_names)?;
 
-    // Write nodes
-    for node_idx in graph.node_identifiers() {
-        let node = &graph[node_idx];
-        writeln!(file, "  node [")?;
-        writeln!(file, "    id {}", node_idx.index())?;
-        writeln!(file, "    label \"{}\"", node_idx.index())?;
-        writeln!(file, "    size {}", node.size)?;
-        writeln!(file, "    maxLenId {}", node.max_len_id)?;
-        writeln!(file, "    hasEnd {}", if node.has_end { 1 } else { 0 })?;
-        writeln!(file, "    paralog {}", if node.paralog { 1 } else { 0 })?;
-        writeln!(
-            file,
-            "    mergedDNA {}",
-            if node.merged_dna { 1 } else { 0 }
-        )?;
-        write_gml_joined(&mut file, "centroid", &node.centroid)?;
-        write_gml_list(
-            &mut file,
-            "members",
-            &node.members.iter().collect::<Vec<_>>(),
-            false,
-        )?;
-        let mut seq_ids: Vec<_> = node.seq_ids.iter().collect();
-        seq_ids.sort();
-        write_gml_list(&mut file, "seqIDs", &seq_ids, true)?;
-        write_gml_joined(&mut file, "dna", &node.dna)?;
-        write_gml_joined(&mut file, "protein", &node.protein)?;
-        write_gml_list(&mut file, "lengths", &node.lengths, false)?;
-        writeln!(file, "    longCentroidID {}", node.long_centroid_id.0)?;
-        writeln!(
-            file,
-            "    longCentroidID \"{}\"",
-            escape_gml(&node.long_centroid_id.1)
-        )?;
-        writeln!(file, "    annotation \"{}\"", escape_gml(&node.annotation))?;
-        writeln!(
-            file,
-            "    description \"{}\"",
-            escape_gml(&node.description)
-        )?;
-        writeln!(file, "  ]")?;
+    // Format nodes in parallel batches to keep peak buffer small and utilize all cores.
+    let node_ids: Vec<NodeIndex> = graph.node_identifiers().collect();
+    for batch in node_ids.chunks(2048) {
+        let rendered: Vec<Result<Vec<u8>>> = batch
+            .par_chunks(256)
+            .map(|slice| {
+                let mut buf = Vec::with_capacity(slice.len() * 1024);
+                let mut seq_ids: Vec<&str> = Vec::new();
+                for &node_idx in slice {
+                    let node = &graph[node_idx];
+                    writeln!(buf, "  node [")?;
+                    writeln!(buf, "    id {}", node_idx.index())?;
+                    writeln!(buf, "    label \"{}\"", node_idx.index())?;
+                    writeln!(buf, "    size {}", node.size)?;
+                    writeln!(buf, "    maxLenId {}", node.max_len_id)?;
+                    writeln!(buf, "    hasEnd {}", if node.has_end { 1 } else { 0 })?;
+                    writeln!(buf, "    paralog {}", if node.paralog { 1 } else { 0 })?;
+                    writeln!(
+                        buf,
+                        "    mergedDNA {}",
+                        if node.merged_dna { 1 } else { 0 }
+                    )?;
+                    write_gml_joined(&mut buf, "centroid", &node.centroid)?;
+                    if node.members.len() == 1 {
+                        buf.extend_from_slice(b"    members \"_networkx_list_start\"\n");
+                    }
+                    for &m in &node.members {
+                        writeln!(buf, "    members {}", m)?;
+                    }
+                    seq_ids.clear();
+                    seq_ids.extend(node.seq_ids.iter().map(String::as_str));
+                    seq_ids.sort_unstable();
+                    if seq_ids.len() == 1 {
+                        buf.extend_from_slice(b"    seqIDs \"_networkx_list_start\"\n");
+                    }
+                    for &s in &seq_ids {
+                        buf.extend_from_slice(b"    seqIDs \"");
+                        write_escaped_gml(&mut buf, s)?;
+                        buf.extend_from_slice(b"\"\n");
+                    }
+                    write_gml_joined(&mut buf, "dna", &node.dna)?;
+                    write_gml_joined(&mut buf, "protein", &node.protein)?;
+                    if node.lengths.len() == 1 {
+                        buf.extend_from_slice(b"    lengths \"_networkx_list_start\"\n");
+                    }
+                    for &len in &node.lengths {
+                        writeln!(buf, "    lengths {}", len)?;
+                    }
+                    writeln!(buf, "    longCentroidID {}", node.long_centroid_id.0)?;
+                    buf.extend_from_slice(b"    longCentroidID \"");
+                    write_escaped_gml(&mut buf, &node.long_centroid_id.1)?;
+                    buf.extend_from_slice(b"\"\n");
+                    buf.extend_from_slice(b"    annotation \"");
+                    write_escaped_gml(&mut buf, &node.annotation)?;
+                    buf.extend_from_slice(b"\"\n");
+                    buf.extend_from_slice(b"    description \"");
+                    write_escaped_gml(&mut buf, &node.description)?;
+                    buf.extend_from_slice(b"\"\n");
+                    writeln!(buf, "  ]")?;
+                }
+                Ok(buf)
+            })
+            .collect();
+        for buf in rendered {
+            file.write_all(&buf?)?;
+        }
     }
 
-    // Write edges
+    // Format edges in parallel batches.
     use petgraph::visit::EdgeRef;
-    for edge in graph.edge_references() {
-        writeln!(file, "  edge [")?;
-        writeln!(file, "    source {}", edge.source().index())?;
-        writeln!(file, "    target {}", edge.target().index())?;
-        writeln!(file, "    size {}", edge.weight().size)?;
-        write_gml_list(
-            &mut file,
-            "members",
-            &edge.weight().members.iter().collect::<Vec<_>>(),
-            false,
-        )?;
-        writeln!(file, "  ]")?;
+    let edges: Vec<_> = graph.edge_references().collect();
+    for batch in edges.chunks(8192) {
+        let rendered: Vec<Result<Vec<u8>>> = batch
+            .par_chunks(1024)
+            .map(|slice| {
+                let mut buf = Vec::with_capacity(slice.len() * 128);
+                for edge in slice {
+                    writeln!(buf, "  edge [")?;
+                    writeln!(buf, "    source {}", edge.source().index())?;
+                    writeln!(buf, "    target {}", edge.target().index())?;
+                    writeln!(buf, "    size {}", edge.weight().size)?;
+                    if edge.weight().members.len() == 1 {
+                        buf.extend_from_slice(b"    members \"_networkx_list_start\"\n");
+                    }
+                    for &m in &edge.weight().members {
+                        writeln!(buf, "    members {}", m)?;
+                    }
+                    writeln!(buf, "  ]")?;
+                }
+                Ok(buf)
+            })
+            .collect();
+        for buf in rendered {
+            file.write_all(&buf?)?;
+        }
     }
 
     writeln!(file, "]")?;

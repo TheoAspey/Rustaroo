@@ -266,7 +266,39 @@ impl FamilyIndex {
             .iter()
             .map(|cluster| cluster.len() * cluster.len().saturating_sub(1) / 2)
             .sum();
-        let builder = equality_builder(dna);
+        let dna_ambig: Vec<bool> = if dna {
+            sequences
+                .iter()
+                .map(|s| s.bytes().any(|b| !matches!(b, b'A' | b'C' | b'G' | b'T')))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (prot_ambig, prot_hists): (Vec<bool>, Vec<[u16; 26]>) = if !dna {
+            let mut ambig = Vec::with_capacity(sequences.len());
+            let mut hists = Vec::with_capacity(sequences.len());
+            for s in &sequences {
+                let mut h = [0u16; 26];
+                let mut is_ambig = false;
+                for b in s.bytes() {
+                    if b.is_ascii_uppercase() && !matches!(b, b'B' | b'X' | b'Z') {
+                        let slot = &mut h[(b - b'A') as usize];
+                        if *slot == u16::MAX {
+                            is_ambig = true;
+                        } else {
+                            *slot += 1;
+                        }
+                    } else {
+                        is_ambig = true;
+                    }
+                }
+                ambig.push(is_ambig);
+                hists.push(h);
+            }
+            (ambig, hists)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()?;
@@ -277,16 +309,36 @@ impl FamilyIndex {
                     cluster
                         .par_iter()
                         .enumerate()
-                        .map(|(offset, &first)| {
+                        .map_init(Vec::<MyersBlock>::new, |scratch, (offset, &first)| {
                             let mut edges = Vec::new();
                             if offset + 1 == cluster.len() {
                                 return edges;
                             }
-                            let query = PreparedQuery::new(sequences[first], dna, &builder);
-                            let limit = query.threshold_distance(threshold);
+                            if threshold == 0.0 {
+                                for &second in &cluster[offset + 1..] {
+                                    edges.push((first, second));
+                                }
+                                return edges;
+                            }
+                            let qseq = sequences[first];
+                            let limit = threshold_distance(qseq.len(), threshold);
+                            let query = FastQuery::new(qseq, dna, limit, dna && !dna_ambig[first]);
+                            let min_shared = qseq.len().saturating_sub(limit);
                             for &second in &cluster[offset + 1..] {
-                                if threshold == 0.0
-                                    || query.matches_with_limit(sequences[second], limit)
+                                let tseq = sequences[second];
+                                if !dna && !prot_ambig[first] && !prot_ambig[second] {
+                                    let qh = &prot_hists[first];
+                                    let th = &prot_hists[second];
+                                    let mut shared = 0usize;
+                                    for i in 0..26 {
+                                        shared += usize::from(qh[i].min(th[i]));
+                                    }
+                                    if shared < min_shared {
+                                        continue;
+                                    }
+                                }
+                                let t_unambig = dna && !dna_ambig[second];
+                                if query.matches_within(tseq.as_bytes(), limit, t_unambig, scratch)
                                 {
                                     edges.push((first, second));
                                 }
@@ -447,6 +499,386 @@ pub fn reference_identity(first: &str, second: &str, dna: bool) -> f64 {
     }
     let builder = equality_builder(dna);
     PreparedQuery::new(query, dna, &builder).identity(target)
+}
+
+fn threshold_distance(length: usize, threshold: f64) -> usize {
+    let passes = |distance: usize| 1.0 - distance as f64 / length as f64 >= threshold;
+    let (mut low, mut high) = (0, length / 2 + 1);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if passes(mid) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low - 1
+}
+
+#[derive(Clone, Copy)]
+struct MyersBlock {
+    positive: u64,
+    negative: u64,
+    distance: usize,
+}
+
+struct BitMyers {
+    slots: [u16; 256],
+    masks: Box<[u64]>,
+    blocks: usize,
+    length: usize,
+    last_shift: u32,
+    last_boundary: u64,
+    last_used: u64,
+}
+
+impl BitMyers {
+    fn new(query: &[u8], dna: bool) -> Self {
+        let length = query.len();
+        let blocks = length.div_ceil(64).max(1);
+        let mut slots = [0u16; 256];
+        let mut slot_count = 1u16;
+        let equivalents = |base: u8| -> &'static [u8] {
+            if dna {
+                match base {
+                    b'A' | b'C' | b'G' | b'T' => b"N",
+                    b'N' => b"ACGT",
+                    _ => b"",
+                }
+            } else {
+                match base {
+                    b'X' => b"*ACBEDGFIHKMLNQPSRTWVYZ",
+                    b'B' => b"DNX",
+                    b'Z' => b"EQX",
+                    b'D' | b'N' => b"BX",
+                    b'E' | b'Q' => b"ZX",
+                    b'*' | b'A' | b'C' | b'G' | b'F' | b'I' | b'H' | b'K' | b'M' | b'L'
+                    | b'P' | b'S' | b'R' | b'T' | b'W' | b'V' | b'Y' => b"X",
+                    _ => b"",
+                }
+            }
+        };
+        for &base in query {
+            for &sym in std::iter::once(&base).chain(equivalents(base)) {
+                let s = &mut slots[usize::from(sym)];
+                if *s == 0 {
+                    *s = slot_count;
+                    slot_count += 1;
+                }
+            }
+        }
+        let mut masks = vec![0u64; usize::from(slot_count) * blocks].into_boxed_slice();
+        for (i, &base) in query.iter().enumerate() {
+            let bit = 1u64 << (i % 64);
+            let blk = i / 64;
+            for &sym in std::iter::once(&base).chain(equivalents(base)) {
+                let s = usize::from(slots[usize::from(sym)]);
+                masks[s * blocks + blk] |= bit;
+            }
+        }
+        let last_width = (length - (blocks - 1) * 64).max(1);
+        let last_shift = (last_width - 1) as u32;
+        let last_boundary = 1u64 << last_shift;
+        let last_used = (last_boundary << 1).wrapping_sub(1);
+        Self {
+            slots,
+            masks,
+            blocks,
+            length,
+            last_shift,
+            last_boundary,
+            last_used,
+        }
+    }
+
+    #[inline(always)]
+    fn matches_within(&self, target: &[u8], limit: usize, scratch: &mut Vec<MyersBlock>) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("popcnt") {
+            return unsafe { self.matches_within_popcnt(target, limit, scratch) };
+        }
+        self.matches_within_inner(target, limit, scratch)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    unsafe fn matches_within_popcnt(
+        &self,
+        target: &[u8],
+        limit: usize,
+        scratch: &mut Vec<MyersBlock>,
+    ) -> bool {
+        self.matches_within_inner(target, limit, scratch)
+    }
+
+    #[inline(always)]
+    fn matches_within_inner(
+        &self,
+        target: &[u8],
+        limit: usize,
+        scratch: &mut Vec<MyersBlock>,
+    ) -> bool {
+        if self.length == 0 || limit >= self.length {
+            return !target.is_empty() || self.length <= limit;
+        }
+        let blocks = self.blocks;
+        if blocks == 1 {
+            let mut pos = u64::MAX;
+            let mut neg = 0u64;
+            let mut dist = self.length;
+            let shift = self.last_shift;
+            for &base in target {
+                let eq = self.masks[usize::from(self.slots[usize::from(base)])];
+                let xv = eq | neg;
+                let xh = ((eq & pos).wrapping_add(pos) ^ pos) | eq;
+                let ph = neg | !(xh | pos);
+                let mh = pos & xh;
+                dist = dist
+                    .wrapping_add(((ph >> shift) & 1) as usize)
+                    .wrapping_sub(((mh >> shift) & 1) as usize);
+                if dist <= limit {
+                    return true;
+                }
+                let ph = ph << 1;
+                let mh = mh << 1;
+                pos = mh | !(xv | ph);
+                neg = ph & xv;
+            }
+            return false;
+        }
+        scratch.clear();
+        scratch.reserve(blocks);
+        for b in 0..blocks {
+            scratch.push(MyersBlock {
+                positive: u64::MAX,
+                negative: 0,
+                distance: ((b + 1) * 64).min(self.length),
+            });
+        }
+        let mut active = blocks;
+        for &base in target {
+            let offset = usize::from(self.slots[usize::from(base)]) * blocks;
+            let eqs = &self.masks[offset..offset + blocks];
+            let (mut pc, mut nc) = (0u64, 0u64);
+            let full = active.min(blocks - 1);
+            for (state, &eq) in scratch[..full].iter_mut().zip(eqs) {
+                let xv = eq | state.negative;
+                let eq_c = eq | nc;
+                let xh = ((eq_c & state.positive).wrapping_add(state.positive) ^ state.positive) | eq_c;
+                let ph = state.negative | !(xh | state.positive);
+                let mh = state.positive & xh;
+                let po = (ph >> 63) & 1;
+                let no = (mh >> 63) & 1;
+                state.distance = state.distance.wrapping_add(po as usize).wrapping_sub(no as usize);
+                let ph = (ph << 1) | pc;
+                let mh = (mh << 1) | nc;
+                state.positive = mh | !(xv | ph);
+                state.negative = ph & xv;
+                pc = po;
+                nc = no;
+            }
+            if active == blocks {
+                let state = &mut scratch[full];
+                let eq = eqs[full];
+                let xv = eq | state.negative;
+                let eq_c = eq | nc;
+                let xh = ((eq_c & state.positive).wrapping_add(state.positive) ^ state.positive) | eq_c;
+                let ph = state.negative | !(xh | state.positive);
+                let mh = state.positive & xh;
+                let po = (ph >> self.last_shift) & 1;
+                let no = (mh >> self.last_shift) & 1;
+                state.distance = state.distance.wrapping_add(po as usize).wrapping_sub(no as usize);
+                if state.distance <= limit {
+                    return true;
+                }
+                let ph = (ph << 1) | pc;
+                let mh = (mh << 1) | nc;
+                state.positive = mh | !(xv | ph);
+                state.negative = ph & xv;
+                pc = po;
+                nc = no;
+            }
+            let carry = pc as i8 - nc as i8;
+            if active < blocks
+                && scratch[active - 1]
+                    .distance
+                    .wrapping_add_signed(-isize::from(carry))
+                    <= limit
+                && (eqs[active] & 1 != 0 || carry < 0)
+            {
+                let width = (self.length - active * 64).min(64);
+                let mut st = MyersBlock {
+                    positive: u64::MAX,
+                    negative: 0,
+                    distance: (scratch[active - 1].distance + width)
+                        .wrapping_add_signed(-isize::from(carry)),
+                };
+                let eq = eqs[active];
+                let boundary = if active + 1 == blocks {
+                    self.last_boundary
+                } else {
+                    1u64 << 63
+                };
+                let xv = eq | st.negative;
+                let eq_c = eq | u64::from(carry < 0);
+                let xh = ((eq_c & st.positive).wrapping_add(st.positive) ^ st.positive) | eq_c;
+                let mut ph = st.negative | !(xh | st.positive);
+                let mut mh = st.positive & xh;
+                let next_carry = i8::from(ph & boundary != 0) - i8::from(mh & boundary != 0);
+                st.distance = st.distance.wrapping_add_signed(next_carry as isize);
+                ph = (ph << 1) | u64::from(carry > 0);
+                mh = (mh << 1) | u64::from(carry < 0);
+                st.positive = mh | !(xv | ph);
+                st.negative = ph & xv;
+                scratch[active] = st;
+                active += 1;
+                if active == blocks && scratch[blocks - 1].distance <= limit {
+                    return true;
+                }
+            }
+            while active > 1 {
+                let st = &scratch[active - 1];
+                let used = if active == blocks {
+                    self.last_used
+                } else {
+                    u64::MAX
+                };
+                if st.distance > limit + (st.positive & used).count_ones() as usize {
+                    active -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        false
+    }
+}
+
+struct DnaTileFilter {
+    bits: Box<[u64]>,
+    required: usize,
+}
+
+impl DnaTileFilter {
+    fn new(query: &[u8], limit: usize) -> Option<Self> {
+        let min_span = query.len().saturating_sub(limit);
+        let required = (min_span.saturating_sub(22) / 12).saturating_sub(limit);
+        if required == 0 || query.len() < 12 {
+            return None;
+        }
+        let words = (query.len() / 4).clamp(64, 512).next_power_of_two();
+        let mut bits = vec![0u64; words].into_boxed_slice();
+        let mask_idx = words - 1;
+        for tile in query.windows(12) {
+            let (slot, mask) = Self::key(tile, mask_idx);
+            bits[slot] |= mask;
+        }
+        Some(Self { bits, required })
+    }
+
+    #[inline(always)]
+    fn key(tile: &[u8], mask_idx: usize) -> (usize, u64) {
+        let a = u64::from_le_bytes(tile[..8].try_into().unwrap());
+        let b = u64::from_le_bytes(tile[4..].try_into().unwrap());
+        let h = (a.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let mask = (1u64 << (h >> 58)) | (1u64 << ((h >> 52) & 63)) | (1u64 << ((h >> 46) & 63));
+        ((h >> 32) as usize & mask_idx, mask)
+    }
+
+    #[inline]
+    fn possible(&self, target: &[u8]) -> bool {
+        let mask_idx = self.bits.len() - 1;
+        let mut hits = 0usize;
+        for tile in target.chunks_exact(12) {
+            let (slot, mask) = Self::key(tile, mask_idx);
+            if self.bits[slot] & mask == mask {
+                hits += 1;
+                if hits >= self.required {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+struct FastQuery {
+    forward: BitMyers,
+    reverse: Option<BitMyers>,
+    fwd_tiles: Option<DnaTileFilter>,
+    rev_tiles: Option<DnaTileFilter>,
+    fwd_exact: Option<memchr::memmem::Finder<'static>>,
+    rev_exact: Option<memchr::memmem::Finder<'static>>,
+}
+
+impl FastQuery {
+    fn new(query: &str, dna: bool, limit: usize, unambig_dna: bool) -> Self {
+        let qbytes = query.as_bytes();
+        let rc = dna.then(|| crate::prokka::reverse_complement(query));
+        let fwd_tiles = if unambig_dna && limit > 0 {
+            DnaTileFilter::new(qbytes, limit)
+        } else {
+            None
+        };
+        let rev_tiles = if unambig_dna && limit > 0 {
+            rc.as_deref().and_then(|r| DnaTileFilter::new(r.as_bytes(), limit))
+        } else {
+            None
+        };
+        let fwd_exact = (limit == 0 && unambig_dna)
+            .then(|| memchr::memmem::Finder::new(qbytes).into_owned());
+        let rev_exact = (limit == 0 && unambig_dna)
+            .then(|| rc.as_deref().map(|r| memchr::memmem::Finder::new(r.as_bytes()).into_owned()))
+            .flatten();
+        Self {
+            forward: BitMyers::new(qbytes, dna),
+            reverse: rc.as_deref().map(|r| BitMyers::new(r.as_bytes(), dna)),
+            fwd_tiles,
+            rev_tiles,
+            fwd_exact,
+            rev_exact,
+        }
+    }
+
+    #[inline]
+    fn matches_within(
+        &self,
+        target: &[u8],
+        limit: usize,
+        unambig_dna: bool,
+        scratch: &mut Vec<MyersBlock>,
+    ) -> bool {
+        if unambig_dna {
+            if let Some(finder) = &self.fwd_exact {
+                if finder.find(target).is_some() {
+                    return true;
+                }
+                if let Some(rfinder) = &self.rev_exact {
+                    return rfinder.find(target).is_some();
+                }
+                return false;
+            }
+        }
+        let fwd_ok = !unambig_dna
+            || self
+                .fwd_tiles
+                .as_ref()
+                .map_or(true, |t| t.possible(target));
+        if fwd_ok && self.forward.matches_within(target, limit, scratch) {
+            return true;
+        }
+        if let Some(reverse) = &self.reverse {
+            let rev_ok = !unambig_dna
+                || self
+                    .rev_tiles
+                    .as_ref()
+                    .map_or(true, |t| t.possible(target));
+            if rev_ok && reverse.matches_within(target, limit, scratch) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 struct PreparedQuery {
@@ -756,4 +1188,40 @@ mod tests {
         assert_eq!(links.clusters(&[c, a, b], &mut scratch), vec![vec![a, b]]);
         assert!(links.clusters(&[c, b], &mut scratch).is_empty());
     }
+
+    #[test]
+    fn fast_query_matches_prepared_query_exactly() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for &(dna, thresh, alphabet) in &[
+            (true, 0.98, &b"ACGT"[..]),
+            (false, 0.70, &b"ACDEFGHIKLMNPQRSTVWY"[..]),
+        ] {
+            let builder = equality_builder(dna);
+            for len in [50usize, 100, 300, 900] {
+                let mut q = vec![0u8; len];
+                for b in &mut q { *b = alphabet[(next() >> 32) as usize % alphabet.len()]; }
+                let qs = std::str::from_utf8(&q).unwrap();
+                let pq = PreparedQuery::new(qs, dna, &builder);
+                let limit = pq.threshold_distance(thresh);
+                let fq = FastQuery::new(qs, dna, limit, dna);
+                let mut scratch = Vec::new();
+                for edits in [0usize, 1, limit.saturating_sub(1), limit, limit + 1, limit + 5] {
+                    let mut target = q.clone();
+                    for _ in 0..edits {
+                        let pos = (next() >> 32) as usize % target.len();
+                        target[pos] = alphabet[(next() >> 32) as usize % alphabet.len()];
+                    }
+                    let ts = std::str::from_utf8(&target).unwrap();
+                    let exp = pq.matches_with_limit(ts, limit);
+                    let got = fq.matches_within(ts.as_bytes(), limit, dna, &mut scratch);
+                    assert_eq!(got, exp, "dna={dna} len={len} limit={limit} edits={edits} tile_ok={:?}", fq.fwd_tiles.as_ref().map(|t| t.possible(ts.as_bytes())));
+                }
+            }
+        }
+    }
+
 }

@@ -25,10 +25,10 @@ use std::sync::OnceLock;
 use super::fxhash::HashMap;
 
 use super::align::{
-    fit_short_in_long, fit_short_in_long_indexed, length_ratio, terminal_identity_parts, LongIndex,
+    fit_short_in_long, length_ratio, place, place_meets, terminal_identity_parts,
 };
 use super::genetic_code::{is_intact, orf_status, strip_terminal_stop, translate};
-use super::synteny::{composition, composition_bound, Composition, FusionIndex};
+use super::synteny::{composition, composition_bound, pack_dense_4mer, Composition, FusionIndex};
 
 const EXTENSION_IDENTITY: f64 = 0.95;
 const EXTENSION_COVERAGE: f64 = 0.90;
@@ -82,10 +82,7 @@ pub struct OtherGenes {
 }
 
 struct GeneIndexes {
-    compositions: HashMap<u32, Composition>,
-    /// 4-mer table of each representative, for the fits where it is the
-    /// longer sequence.
-    long: HashMap<u32, LongIndex>,
+    compositions: Box<[Composition]>,
     windows: FusionIndex,
 }
 
@@ -101,17 +98,13 @@ impl OtherGenes {
         self.indexes.get_or_init(|| {
             let mut ids: Vec<u32> = self.reps.keys().copied().collect();
             ids.sort_unstable();
+            let id_bound = ids.last().map_or(0, |&id| id as usize + 1);
+            let mut compositions = vec![[0u32; 32]; id_bound];
+            for (&id, protein) in &self.reps {
+                compositions[id as usize] = composition(protein);
+            }
             GeneIndexes {
-                compositions: self
-                    .reps
-                    .iter()
-                    .map(|(&id, protein)| (id, composition(protein)))
-                    .collect(),
-                long: self
-                    .reps
-                    .iter()
-                    .map(|(&id, protein)| (id, LongIndex::new(protein)))
-                    .collect(),
+                compositions: compositions.into_boxed_slice(),
                 windows: FusionIndex::new(&self.reps, &ids),
             }
         })
@@ -567,57 +560,156 @@ fn refuse_private_extensions<'a>(
     }
 }
 
+thread_local! {
+    static FUSION_HITS: std::cell::RefCell<(Vec<(u32, i32)>, Vec<(isize, u32)>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 fn matches_other_gene(peptide: &[u8], whole: &[u8], others: &OtherGenes, own_cluster: u32) -> bool {
     if peptide.len() < FUSION_MIN_AA {
         return false;
     }
     let indexes = others.indexes();
-    // Whichever way round the fit runs, it needs a raw 4-window the peptide
-    // and the representative both carry, so a family the window index does
-    // not list - including one too short to hold a window - could only ever
-    // have failed `matches_tail`. Narrowing to those families replaces the
-    // scan over every family with a scan over the ones that can hit.
-    let candidates = indexes.windows.sharing(peptide, false);
-    if candidates.is_empty() {
-        return false;
-    }
-    let peptide_composition = composition(peptide);
-    let peptide_index = LongIndex::new(peptide);
-    candidates
-        .into_iter()
-        .filter(|id| *id != own_cluster)
-        .any(|id| {
+    FUSION_HITS.with(|cell| {
+        let (hits, votes) = &mut *cell.borrow_mut();
+        hits.clear();
+        let mut peptide_packable = true;
+        for (i, w) in peptide.windows(4).enumerate() {
+            if let Some(key) = pack_dense_4mer(w) {
+                let i_i32 = i as i32;
+                for &(id, j) in indexes.windows.postings(key) {
+                    if id != own_cluster {
+                        hits.push((id, j as i32 - i_i32));
+                    }
+                }
+            } else {
+                peptide_packable = false;
+            }
+        }
+        if hits.is_empty() {
+            return false;
+        }
+        hits.sort_unstable();
+        let peptide_composition = composition(peptide);
+
+        let mut pos = 0usize;
+        let n = hits.len();
+        while pos < n {
+            let id = hits[pos].0;
+            let mut end = pos + 1;
+            while end < n && hits[end].0 == id {
+                end += 1;
+            }
+            let run = &hits[pos..end];
+            pos = end;
+
             let other = &others.reps[&id];
-            // Exact skip: fit identity is matches / shorter length, and the
-            // matches can never exceed the shared residue composition.
+            if other.len() < 4 {
+                continue;
+            }
+            let pep_is_short = peptide.len() <= other.len();
+            if pep_is_short {
+                if !indexes.windows.is_packable(id) {
+                    continue;
+                }
+            } else if !peptide_packable {
+                continue;
+            }
+
             let shorter = peptide.len().min(other.len());
             if shorter > 0
-                && (composition_bound(&peptide_composition, &indexes.compositions[&id]) as f64
+                && (composition_bound(&peptide_composition, &indexes.compositions[id as usize])
+                    as f64
                     / shorter as f64)
                     < FUSION_IDENTITY
             {
-                return false;
+                continue;
             }
-            let matches_tail = if peptide.len() <= other.len() {
-                fit_short_in_long_indexed(peptide, other, &indexes.long[&id])
+
+            let (short_seq, long_seq) = if pep_is_short {
+                (peptide, other.as_slice())
             } else {
-                fit_short_in_long_indexed(other, peptide, &peptide_index)
-            }
-            .is_some_and(|fit| fit.identity >= FUSION_IDENTITY && fit.coverage >= FUSION_COVERAGE);
+                (other.as_slice(), peptide)
+            };
+
+            let matches_tail = if run[0].1 == run[run.len() - 1].1 {
+                let diag = if pep_is_short {
+                    run[0].1 as isize
+                } else {
+                    -(run[0].1 as isize)
+                };
+                place_meets(short_seq, long_seq, diag, FUSION_IDENTITY, FUSION_COVERAGE)
+            } else {
+                votes.clear();
+                let mut r = 0usize;
+                while r < run.len() {
+                    let raw_d = run[r].1;
+                    let mut r_end = r + 1;
+                    while r_end < run.len() && run[r_end].1 == raw_d {
+                        r_end += 1;
+                    }
+                    let diag = if pep_is_short {
+                        raw_d as isize
+                    } else {
+                        -(raw_d as isize)
+                    };
+                    votes.push((diag, (r_end - r) as u32));
+                    r = r_end;
+                }
+                let rank = |a: &(isize, u32), b: &(isize, u32)| b.1.cmp(&a.1).then(a.0.cmp(&b.0));
+                if votes.len() > 8 {
+                    votes.select_nth_unstable_by(8, rank);
+                    votes[..8].sort_unstable_by(rank);
+                } else {
+                    votes.sort_unstable_by(rank);
+                }
+                let best_votes = votes[0].1;
+                let mut chosen: Option<super::align::Fit> = None;
+                let mut taken = 0usize;
+                for &(diagonal, v) in votes.iter() {
+                    if v.saturating_mul(5) < best_votes {
+                        continue;
+                    }
+                    taken += 1;
+                    if let Some(placed) = place(short_seq, long_seq, diagonal) {
+                        let replace = match chosen {
+                            None => true,
+                            Some(previous) => {
+                                placed.identity > previous.identity + 1e-12
+                                    || ((placed.identity - previous.identity).abs() <= 1e-12
+                                        && placed.coverage > previous.coverage + 1e-12)
+                            }
+                        };
+                        if replace {
+                            chosen = Some(placed);
+                        }
+                    }
+                    if taken == 8 {
+                        break;
+                    }
+                }
+                chosen.is_some_and(|fit| {
+                    fit.identity >= FUSION_IDENTITY && fit.coverage >= FUSION_COVERAGE
+                })
+            };
+
             if !matches_tail {
-                return false;
+                continue;
             }
             let (short, long) = if whole.len() <= other.len() {
                 (whole, other.as_slice())
             } else {
                 (other.as_slice(), whole)
             };
-            // A whole-protein paralog is not evidence for an independent
-            // fused tail on the candidate's otherwise intact allele.
-            !(length_ratio(short, long) >= 0.95
+            if !(length_ratio(short, long) >= 0.95
                 && terminal_identity_parts(short, &[], long)
                     .is_some_and(|identity| identity + f64::EPSILON >= WHOLE_GENE_IDENTITY))
-        })
+            {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 fn most_frequent<'a>(alleles: &[&'a Allele]) -> &'a Allele {
