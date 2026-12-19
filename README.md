@@ -6,13 +6,13 @@ sequence for each family.
 
 ## Run
 
-The [v1.2.6 release](https://github.com/TheoAspey/Rustaroo/releases/tag/v1.2.6)
+The [v1.2.7 release](https://github.com/TheoAspey/Rustaroo/releases/tag/v1.2.7)
 image is Linux/amd64 and includes CD-HIT and MAFFT:
 
 ```bash
-docker run --rm ghcr.io/theoaspey/rustaroo:1.2.6 --version
+docker run --rm ghcr.io/theoaspey/rustaroo:1.2.7 --version
 
-docker run --rm -v "$PWD":/data ghcr.io/theoaspey/rustaroo:1.2.6 \
+docker run --rm -v "$PWD":/data ghcr.io/theoaspey/rustaroo:1.2.7 \
   -i genome1.gff genome2.gff \
   -o results \
   --clean-mode strict \

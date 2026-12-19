@@ -1809,15 +1809,113 @@ struct ConflictOutcome {
 }
 
 fn conflict_width(graph: &Graph<GeneNode, GeneEdge>, jobs: usize) -> usize {
-    // Each worker holds two marks and an owner per node slot.
-    let bytes = graph.node_bound() * (3 * size_of::<u32>() + 2 * size_of::<NodeIndex>());
-    if jobs < 2 {
+    conflict_workers(
+        graph.node_bound(),
+        jobs,
+        rayon::current_num_threads(),
+        scratch_budget_bytes(),
+    )
+}
+
+/// Bytes of per-node scratch one conflict worker owns: two walk generations,
+/// one auxiliary generation, and an owner, plus the neighbour slot the walk records.
+fn worker_mark_bytes(node_bound: usize) -> usize {
+    node_bound * (3 * size_of::<u32>() + 2 * size_of::<NodeIndex>())
+}
+
+/// How many conflict genomes to resolve at once.
+///
+/// Families run one at a time, so this is the only parallel width in paralog
+/// assignment. A fixed 1 GiB ceiling fitted 7 workers at 10k nodes and 3 at
+/// 20k, leaving the rest of the threads idle. The budget is a quarter of the
+/// memory the process is allowed to use. Below about 850,000 nodes, 64 mark
+/// arrays already fit in 1 GiB, so small runs keep every thread they can fill.
+/// One worker is kept when a single array is larger than the quarter.
+fn conflict_workers(node_bound: usize, jobs: usize, threads: usize, budget: usize) -> usize {
+    let bytes = worker_mark_bytes(node_bound);
+    if jobs < 2 || threads == 0 || bytes == 0 {
         return 1;
     }
-    rayon::current_num_threads()
-        .min(jobs)
-        .min(1 + (1024 * 1024 * 1024) / bytes.max(1))
-        .max(1)
+    threads.min(jobs).min((budget / bytes).max(1))
+}
+
+/// Quarter of the job's memory limit. The resident graph stays inside the
+/// other three quarters. A cgroup limit is the Slurm allocation; without one,
+/// MemAvailable is what this machine can still give the process. When neither
+/// is readable the historical 1 GiB ceiling remains.
+fn scratch_budget_bytes() -> usize {
+    match job_memory_limit() {
+        Some(total) => (total / 4).max(1) as usize,
+        None => 1024 * 1024 * 1024,
+    }
+}
+
+fn job_memory_limit() -> Option<u64> {
+    cgroup_memory_limit().or_else(mem_available)
+}
+
+fn cgroup_memory_limit() -> Option<u64> {
+    let raw = std::fs::read_to_string(cgroup_memory_file()?).ok()?;
+    parse_memory_limit(&raw)
+}
+
+fn cgroup_memory_file() -> Option<std::path::PathBuf> {
+    let self_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    for line in self_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(id), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        // cgroup v2: "0::/job/path". v1 memory lines name the controller.
+        let v2 = id == "0" && controllers.is_empty();
+        let v1 = controllers.split(',').any(|controller| controller == "memory");
+        if !v2 && !v1 {
+            continue;
+        }
+        let root = if v2 {
+            std::path::Path::new("/sys/fs/cgroup")
+        } else {
+            std::path::Path::new("/sys/fs/cgroup/memory")
+        };
+        let name = if v2 {
+            "memory.max"
+        } else {
+            "memory.limit_in_bytes"
+        };
+        let file = root.join(path.trim_start_matches('/')).join(name);
+        if file.is_file() {
+            return Some(file);
+        }
+    }
+    let root = std::path::PathBuf::from("/sys/fs/cgroup/memory.max");
+    root.is_file().then_some(root)
+}
+
+/// "max", a blank file, or the cgroup-v1 unset sentinel (near 2^63) mean
+/// the controller is not limiting this process.
+fn parse_memory_limit(raw: &str) -> Option<u64> {
+    let text = raw.trim();
+    if text.is_empty() || text == "max" {
+        return None;
+    }
+    let bytes: u64 = text.parse().ok()?;
+    if bytes == 0 || bytes > (1 << 60) {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn mem_available() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in info.lines() {
+        let Some(rest) = line.strip_prefix("MemAvailable:") else {
+            continue;
+        };
+        let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        return Some(kb.saturating_mul(1024));
+    }
+    None
 }
 
 /// Finish one genome's copies from its first same-genome conflict.
@@ -3172,5 +3270,37 @@ mod tests {
 
         // Node with size 2 should be removed (below min_support of 3)
         assert!(graph.node_count() < initial_count);
+    }
+
+    #[test]
+    fn conflict_workers_follow_the_memory_budget() {
+        let gib = 1024 * 1024 * 1024;
+        let nodes_10k = 8_694_709;
+        let nodes_20k = 20_446_220;
+
+        assert_eq!(conflict_workers(nodes_20k, 1, 64, 85 * gib), 1);
+        assert_eq!(conflict_workers(100_000, 64, 64, gib), 64);
+        assert_eq!(conflict_workers(nodes_20k, 3, 64, 85 * gib), 3);
+
+        // The old 1 GiB ceiling: 6 workers at the 10k graph, 2 at 20k.
+        assert_eq!(conflict_workers(nodes_10k, 10_000, 64, gib), 6);
+        assert_eq!(conflict_workers(nodes_20k, 20_000, 64, gib), 2);
+
+        // A quarter of the 220G and 340G jobs covers all 64 threads.
+        assert_eq!(conflict_workers(nodes_10k, 10_000, 64, 55 * gib), 64);
+        assert_eq!(conflict_workers(nodes_20k, 20_000, 64, 85 * gib), 64);
+
+        // One array larger than the budget still gets a single worker.
+        assert_eq!(conflict_workers(nodes_20k, 100, 64, 1024), 1);
+        assert!(scratch_budget_bytes() >= gib / 4);
+    }
+
+    #[test]
+    fn memory_limit_parser_rejects_an_unset_cgroup() {
+        assert_eq!(parse_memory_limit("max"), None);
+        assert_eq!(parse_memory_limit(""), None);
+        assert_eq!(parse_memory_limit("0"), None);
+        assert_eq!(parse_memory_limit("9223372036854771712"), None);
+        assert_eq!(parse_memory_limit("343597383680"), Some(343_597_383_680));
     }
 }
