@@ -9,14 +9,13 @@ use anyhow::{Context, Result};
 use dashmap::DashMap;
 use indicatif::{ProgressBar, ProgressStyle};
 use parking_lot::Mutex;
-use petgraph::graph::NodeIndex;
+use petgraph::graph::{EdgeIndex, NodeIndex};
+use petgraph::visit::{EdgeRef, IntoEdgeReferences};
 use rayon::prelude::*;
 use std::borrow::Cow;
-use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::hash::BuildHasher;
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -109,7 +108,8 @@ pub fn find_missing_with_ids(
     let search_started = Instant::now();
     let filter_ctx = ConflictFilterContext::new(graph, options.creation_order_ties);
     let parallel_inner = gff_files.len() < rayon::current_num_threads().saturating_mul(2);
-    let cache = RefindCache::new(ALIGNMENT_CACHE_BUDGET);
+    let cache_budget = alignment_cache_budget_bytes();
+    let cache = RefindCache::new_with_admission(cache_budget);
     let uses = MatcherUses::new(&search_list, &merged_sequences);
     let hits: Result<Vec<_>> = gff_files
         .par_iter()
@@ -148,7 +148,7 @@ pub fn find_missing_with_ids(
     let search_elapsed = search_started.elapsed();
     log::info!(
         "Refind search single-pass:{}: wall {:.3}s; {} hits, {} misses, {} evictions (strand pairs)",
-        ALIGNMENT_CACHE_MIB,
+        cache_budget / MIB,
         search_elapsed.as_secs_f64(),
         stats.hits,
         stats.misses,
@@ -294,7 +294,23 @@ struct ConflictLocation {
 #[derive(Default)]
 struct GenomeSearch<'a> {
     searches: Vec<GeneSearch<'a>>,
+    anchor_pool: Vec<&'a str>,
     conflicts: Vec<(NodeIndex, &'a str)>,
+}
+
+impl<'a> GenomeSearch<'a> {
+    #[inline]
+    fn push_search(&mut self, node: NodeIndex, sequence: &'a str, anchors: &[&'a str]) {
+        let anchor_start = self.anchor_pool.len() as u32;
+        let anchor_len = anchors.len() as u32;
+        self.anchor_pool.extend_from_slice(anchors);
+        self.searches.push(GeneSearch {
+            node,
+            sequence,
+            anchor_start,
+            anchor_len,
+        });
+    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -378,15 +394,33 @@ impl ConflictFilterContext {
 struct GeneSearch<'a> {
     node: NodeIndex,
     sequence: &'a str,
-    anchors: Box<[&'a str]>,
+    anchor_start: u32,
+    anchor_len: u32,
+}
+
+impl<'a> GeneSearch<'a> {
+    #[inline]
+    fn anchors<'b>(&self, pool: &'b [&'a str]) -> &'b [&'a str] {
+        let start = self.anchor_start as usize;
+        let end = start + self.anchor_len as usize;
+        &pool[start..end]
+    }
 }
 
 const MIB: usize = 1024 * 1024;
 const ALIGNMENT_CACHE_MIB: usize = 96;
 const ALIGNMENT_CACHE_BUDGET: usize = ALIGNMENT_CACHE_MIB * MIB;
+const ALIGNMENT_CACHE_MAX_BUDGET: usize = 4 * 1024 * MIB;
 const ALIGNMENT_CACHE_SHARDS: usize = 64;
 // Account conservatively for table/queue slots and the window allocation.
 const ALIGNMENT_ENTRY_OVERHEAD: usize = 256;
+
+fn alignment_cache_budget_bytes() -> usize {
+    match crate::clean_network::job_memory_limit() {
+        Some(total) => ((total / 32) as usize).clamp(ALIGNMENT_CACHE_BUDGET, ALIGNMENT_CACHE_MAX_BUDGET),
+        None => ALIGNMENT_CACHE_BUDGET,
+    }
+}
 
 struct RefindCache {
     matchers: DashMap<String, Arc<CachedMatcher>, crate::reference::fxhash::FxBuildHasher>,
@@ -404,6 +438,7 @@ impl Default for RefindCache {
 struct CachedMatcher {
     id: usize,
     matcher: RefindMatcher,
+    cacheable: bool,
 }
 
 /// Lookups still to come for each distinct query sequence. Most queries are
@@ -444,10 +479,10 @@ impl<'a> MatcherUses<'a> {
             *uses.entry(sequence).or_default() += count;
         }
         // Only track sequences looked up more than once; single-use sequences
-        // bypass the matcher cache entirely so they never bloat the DashMap.
+        // bypass both the matcher cache and alignment cache entirely.
         Self(
             uses.into_iter()
-                .filter(|&(_, count)| count >= 8)
+                .filter(|&(_, count)| count >= 2)
                 .map(|(sequence, count)| (sequence, AtomicUsize::new(count)))
                 .collect(),
         )
@@ -468,11 +503,20 @@ impl<'a> MatcherUses<'a> {
 }
 
 impl RefindCache {
+    #[cfg(test)]
     fn new(budget: usize) -> Self {
         Self {
             matchers: DashMap::with_hasher(Default::default()),
             next_query_id: AtomicUsize::new(0),
             alignments: AlignmentCache::new(budget),
+        }
+    }
+
+    fn new_with_admission(budget: usize) -> Self {
+        Self {
+            matchers: DashMap::with_hasher(Default::default()),
+            next_query_id: AtomicUsize::new(0),
+            alignments: AlignmentCache::new_with_admission(budget),
         }
     }
 
@@ -486,6 +530,7 @@ impl RefindCache {
                     id: self.next_query_id.fetch_add(1, Ordering::Relaxed),
                     matcher: RefindMatcher::new(sequence.as_bytes())
                         .expect("query is nonempty"),
+                    cacheable: false,
                 }));
             }
         }
@@ -507,6 +552,7 @@ impl RefindCache {
                         id: self.next_query_id.fetch_add(1, Ordering::Relaxed),
                         matcher: RefindMatcher::new(sequence.as_bytes())
                             .expect("query is nonempty"),
+                        cacheable: true,
                     })
                 })
                 .value(),
@@ -660,18 +706,68 @@ struct AlignmentStats {
     charged_bytes: usize,
 }
 
+const ADMISSION_LOG2_BITS: u32 = 26; // 67,108,864 bits = 8 MiB
+const ADMISSION_WORDS: usize = 1usize << (ADMISSION_LOG2_BITS - 6);
+const ADMISSION_MASK: u64 = (1u64 << ADMISSION_LOG2_BITS) - 1;
+
+#[inline]
+fn hash_alignment_key(query_id: QueryKey, target: &str) -> u64 {
+    const K: u64 = 0x517cc1b727220a95;
+    let mut h = (query_id.0 as u64)
+        .wrapping_mul(K)
+        ^ (query_id.1 as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    let bytes = target.as_bytes();
+    h = (h.rotate_left(5) ^ (bytes.len() as u64)).wrapping_mul(K);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= (b as u64) << (8 * i);
+        }
+        h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
+    }
+    // Murmur3 fmix64 finalizer for strong avalanche across shard + filter bits.
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
+    h ^= h >> 33;
+    h
+}
+
 struct AlignmentCache {
-    hasher: RandomState,
     shards: [Mutex<AlignmentShard>; ALIGNMENT_CACHE_SHARDS],
     shard_budget: usize,
+    admission: Option<Box<[AtomicU64]>>,
 }
 
 impl AlignmentCache {
+    #[cfg(test)]
     fn new(budget: usize) -> Self {
         Self {
-            hasher: RandomState::new(),
             shards: std::array::from_fn(|_| Mutex::default()),
             shard_budget: budget / ALIGNMENT_CACHE_SHARDS,
+            admission: None,
+        }
+    }
+
+    fn new_with_admission(budget: usize) -> Self {
+        let admission = if budget >= ALIGNMENT_CACHE_SHARDS * ALIGNMENT_ENTRY_OVERHEAD {
+            let mut words = Vec::with_capacity(ADMISSION_WORDS);
+            words.resize_with(ADMISSION_WORDS, || AtomicU64::new(0));
+            Some(words.into_boxed_slice())
+        } else {
+            None
+        };
+        Self {
+            shards: std::array::from_fn(|_| Mutex::default()),
+            shard_budget: budget / ALIGNMENT_CACHE_SHARDS,
+            admission,
         }
     }
 
@@ -685,7 +781,18 @@ impl AlignmentCache {
         if charge > self.shard_budget {
             return align();
         }
-        let key = self.hasher.hash_one((query_id, target));
+        let key = hash_alignment_key(query_id, target);
+        if let Some(bits) = &self.admission {
+            let idx1 = (key & ADMISSION_MASK) as usize;
+            let idx2 = ((key >> ADMISSION_LOG2_BITS) & ADMISSION_MASK) as usize;
+            let m1 = 1u64 << (idx1 & 63);
+            let m2 = 1u64 << (idx2 & 63);
+            let prev1 = bits[idx1 >> 6].fetch_or(m1, Ordering::Relaxed);
+            let prev2 = bits[idx2 >> 6].fetch_or(m2, Ordering::Relaxed);
+            if (prev1 & m1) == 0 || (prev2 & m2) == 0 {
+                return align();
+            }
+        }
         self.get_or_align_hashed(key, query_id, target, align)
     }
 
@@ -900,7 +1007,7 @@ fn search_gff_file_impl(
         needed_anchors.insert(anchor);
     }
     for gene_search in &search.searches {
-        for &anchor in &gene_search.anchors {
+        for &anchor in gene_search.anchors(&search.anchor_pool) {
             needed_anchors.insert(anchor);
         }
     }
@@ -950,7 +1057,7 @@ fn search_gff_file_impl(
         }
     }
     for gene_search in &search.searches {
-        for &anchor in &gene_search.anchors {
+        for &anchor in gene_search.anchors(&search.anchor_pool) {
             let &(contig_idx, _, _) = annotations.get(anchor).with_context(|| {
                 format!("Missing neighbor annotation {} in {}", anchor, gff_file)
             })?;
@@ -1078,7 +1185,8 @@ fn search_gff_file_impl(
         let matcher = cache.get_with_uses(gene_search.sequence, uses);
         let mut windows = crate::reference::fxhash::HashSet::default();
 
-        for &anchor in &gene_search.anchors {
+        let anchors = gene_search.anchors(&search.anchor_pool);
+        for &anchor in anchors {
             let &(contig_idx, start, end) = &annotations[anchor];
             let contig_seq = &contig_seqs[contig_idx as usize];
             let rc_contig = &rc_contigs[contig_idx as usize];
@@ -1088,7 +1196,7 @@ fn search_gff_file_impl(
                 .saturating_add(options.search_radius)
                 .min(contig_seq.len());
             // A repeated window has the same score and cannot win a strict tie.
-            if gene_search.anchors.len() > 1 && !windows.insert((contig_idx, offset, window_end)) {
+            if anchors.len() > 1 && !windows.insert((contig_idx, offset, window_end)) {
                 continue;
             }
             let found = matcher.as_ref().and_then(|matcher| {
@@ -1319,7 +1427,7 @@ fn search_prepared(
         (None, [None, None], false)
     };
     let alignments = exact_dom.unwrap_or_else(|| {
-        cache.get_or_align((matcher.id, filter), targets[canonical], || {
+        let compute = || {
             let mut align = |strand: usize| {
                 let span = hi_spans[strand]?;
                 if let Some(hit) = exact_partial[canonical ^ strand] {
@@ -1352,7 +1460,12 @@ fn search_prepared(
                 align(canonical ^ 1)
             };
             [first, second]
-        })
+        };
+        if matcher.cacheable {
+            cache.get_or_align((matcher.id, filter), targets[canonical], compute)
+        } else {
+            compute()
+        }
     });
     let mut best = None;
     let mut best_score = 0.0;
@@ -1622,29 +1735,21 @@ pub fn load_annotation_ids_from(
     Ok((id_to_gff, i))
 }
 
-fn build_search_list<'a, M: crate::output::StringLookup>(
+fn build_search_list<'a, M: crate::output::StringLookup + Sync>(
     graph: &'a Graph<GeneNode, GeneEdge>,
     id_to_gff: &'a M,
 ) -> Result<HashMap<usize, GenomeSearch<'a>>> {
-    let mut search_list: HashMap<usize, GenomeSearch<'a>> = HashMap::new();
-    let mut seen = crate::reference::fxhash::HashMap::default();
-    let mut buckets: Vec<(usize, BTreeSet<&'a str>)> = Vec::new();
-    // Each neighbour's (member, annotation id) list is resolved once, in the
-    // neighbour's own `seq_ids` iteration order, and its conflict locations
-    // are recorded at that first visit; later visits only add searches.
-    // `conflicts` is a set, so inserting once instead of once per adjacent
-    // node yields the same contents.
-    // The graph is a StableGraph, so indices can exceed node_count().
-    let mut resolved: Vec<Option<Vec<(usize, &'a str)>>> =
-        vec![None; petgraph::visit::NodeIndexable::node_bound(graph)];
+    const SEARCH_SHARDS: usize = 64;
+    const DENSE_MEMBER_LIMIT: usize = 262_144;
 
+    let bound = petgraph::visit::NodeIndexable::node_bound(graph);
+    let mut is_query = vec![false; bound];
+    let mut query_nodes: Vec<(NodeIndex, &'a str)> = Vec::new();
     for node_idx in graph.node_indices() {
         let node = &graph[node_idx];
-
         if node.dna.is_empty() {
             continue;
         }
-
         let query_seq = node.dna.get(node.max_len_id).with_context(|| {
             format!(
                 "Invalid representative DNA index for node {}",
@@ -1654,63 +1759,192 @@ fn build_search_list<'a, M: crate::output::StringLookup>(
         if query_seq.is_empty() {
             continue;
         }
+        is_query[node_idx.index()] = true;
+        query_nodes.push((node_idx, query_seq.as_str()));
+    }
+    if query_nodes.is_empty() {
+        return Ok(HashMap::new());
+    }
 
-        for neighbor_idx in graph.neighbors(node_idx) {
-            let slot = &mut resolved[neighbor_idx.index()];
-            if slot.is_none() {
-                let neighbor = &graph[neighbor_idx];
-                let mut ids = Vec::with_capacity(neighbor.seq_ids.len());
-                for seq_id in &neighbor.seq_ids {
-                    let member = seq_id
-                        .split('_')
-                        .next()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .with_context(|| format!("Invalid genome ID in sequence {}", seq_id))?;
-                    let gff_id = id_to_gff.get_str(seq_id).with_context(|| {
-                        format!("Missing original annotation ID for {}", seq_id)
-                    })?;
-                    search_list
-                        .entry(member)
+    // Resolve exactly those nodes adjacent to at least one valid query node
+    // (preserving isolated-node exclusion parity with the serial loop).
+    let resolve_nodes: Vec<NodeIndex> = (0..bound)
+        .into_par_iter()
+        .filter_map(|i| {
+            let node = NodeIndex::new(i);
+            graph.node_weight(node)?;
+            graph
+                .neighbors(node)
+                .any(|u| is_query[u.index()])
+                .then_some(node)
+        })
+        .collect();
+
+    let resolved_pairs: Result<Vec<(NodeIndex, Box<[(usize, &'a str)]>)>> = resolve_nodes
+        .par_iter()
+        .map(|&neighbor_idx| {
+            let neighbor = &graph[neighbor_idx];
+            let mut ids = Vec::with_capacity(neighbor.seq_ids.len());
+            for seq_id in &neighbor.seq_ids {
+                let member = seq_id
+                    .split('_')
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .with_context(|| format!("Invalid genome ID in sequence {}", seq_id))?;
+                let gff_id = id_to_gff.get_str(seq_id).with_context(|| {
+                    format!("Missing original annotation ID for {}", seq_id)
+                })?;
+                ids.push((member, gff_id));
+            }
+            Ok((neighbor_idx, ids.into_boxed_slice()))
+        })
+        .collect();
+    let resolved_pairs = resolved_pairs?;
+
+    let mut resolved: Vec<Box<[(usize, &'a str)]>> = vec![Box::default(); bound];
+    for (node, ids) in resolved_pairs {
+        resolved[node.index()] = ids;
+    }
+
+    // Partition conflict locations by genome shard in parallel.
+    let conflict_chunk_size = resolve_nodes
+        .len()
+        .div_ceil(rayon::current_num_threads().max(1))
+        .max(1);
+    let conflict_chunks: Vec<Vec<Vec<(usize, NodeIndex, &'a str)>>> = resolve_nodes
+        .par_chunks(conflict_chunk_size)
+        .map(|chunk| {
+            let mut by_shard: Vec<Vec<(usize, NodeIndex, &'a str)>> =
+                (0..SEARCH_SHARDS).map(|_| Vec::new()).collect();
+            for &neighbor_idx in chunk {
+                for &(member, gff_id) in &resolved[neighbor_idx.index()] {
+                    by_shard[member % SEARCH_SHARDS].push((member, neighbor_idx, gff_id));
+                }
+            }
+            by_shard
+        })
+        .collect();
+
+    // Partition query nodes into contiguous chunks (preserving exact NodeIndex order
+    // within and across chunks) and emit searches into 64 genome shards.
+    struct SearchChunk<'a> {
+        by_shard: Vec<Vec<(usize, GeneSearch<'a>)>>,
+        anchors: Vec<&'a str>,
+    }
+    let query_chunk_size = query_nodes
+        .len()
+        .div_ceil(rayon::current_num_threads().max(1))
+        .max(1);
+    let search_chunks: Vec<SearchChunk<'a>> = query_nodes
+        .par_chunks(query_chunk_size)
+        .map(|chunk| {
+            let mut by_shard: Vec<Vec<(usize, GeneSearch<'a>)>> =
+                (0..SEARCH_SHARDS).map(|_| Vec::new()).collect();
+            let mut anchors: Vec<&'a str> = Vec::new();
+            let mut member_gen: Vec<u32> = Vec::new();
+            let mut epoch = 0u32;
+            let mut pairs: Vec<(usize, &'a str)> = Vec::new();
+
+            for &(node_idx, query_seq) in chunk {
+                let node = &graph[node_idx];
+                epoch = epoch.wrapping_add(1);
+                if epoch == 0 {
+                    member_gen.fill(0);
+                    epoch = 1;
+                }
+                let mut has_sparse = false;
+                for &m in &node.members {
+                    if m < DENSE_MEMBER_LIMIT {
+                        if m >= member_gen.len() {
+                            member_gen.resize(m + 1, 0);
+                        }
+                        member_gen[m] = epoch;
+                    } else {
+                        has_sparse = true;
+                    }
+                }
+
+                pairs.clear();
+                for neighbor_idx in graph.neighbors(node_idx) {
+                    for &(member, gff_id) in &resolved[neighbor_idx.index()] {
+                        let present = if member < DENSE_MEMBER_LIMIT {
+                            member < member_gen.len() && member_gen[member] == epoch
+                        } else if has_sparse {
+                            node.members.contains(&member)
+                        } else {
+                            false
+                        };
+                        if !present {
+                            pairs.push((member, gff_id));
+                        }
+                    }
+                }
+                if pairs.is_empty() {
+                    continue;
+                }
+                // Sorting by (member, gff_id) and deduplicating matches BTreeSet<&str>
+                // anchor order and emits one GeneSearch per missing genome for this node.
+                pairs.sort_unstable();
+                pairs.dedup();
+                let mut i = 0;
+                while i < pairs.len() {
+                    let member = pairs[i].0;
+                    let start = anchors.len() as u32;
+                    while i < pairs.len() && pairs[i].0 == member {
+                        anchors.push(pairs[i].1);
+                        i += 1;
+                    }
+                    let len = (anchors.len() as u32) - start;
+                    by_shard[member % SEARCH_SHARDS].push((
+                        member,
+                        GeneSearch {
+                            node: node_idx,
+                            sequence: query_seq,
+                            anchor_start: start,
+                            anchor_len: len,
+                        },
+                    ));
+                }
+            }
+
+            SearchChunk { by_shard, anchors }
+        })
+        .collect();
+
+    // Merge chunks in exact chunk order per genome shard in parallel, and sort/dedup conflicts.
+    let shard_maps: Vec<HashMap<usize, GenomeSearch<'a>>> = (0..SEARCH_SHARDS)
+        .into_par_iter()
+        .map(|s| {
+            let mut map: HashMap<usize, GenomeSearch<'a>> = HashMap::new();
+            for chunk in &search_chunks {
+                for &(member, ref gs) in &chunk.by_shard[s] {
+                    map.entry(member).or_default().push_search(
+                        gs.node,
+                        gs.sequence,
+                        gs.anchors(&chunk.anchors),
+                    );
+                }
+            }
+            for c_chunk in &conflict_chunks {
+                for &(member, neighbor_idx, gff_id) in &c_chunk[s] {
+                    map.entry(member)
                         .or_default()
                         .conflicts
                         .push((neighbor_idx, gff_id));
-                    ids.push((member, gff_id));
-                }
-                *slot = Some(ids);
-            }
-
-            for &(member, gff_id) in slot.as_ref().unwrap() {
-                if !node.members.contains(&member) {
-                    let position = if let Some(&(_, position)) =
-                        seen.get(&member).filter(|&&(node, _)| node == node_idx)
-                    {
-                        position
-                    } else {
-                        let position = buckets.len();
-                        buckets.push((member, BTreeSet::new()));
-                        seen.insert(member, (node_idx, position));
-                        position
-                    };
-                    buckets[position].1.insert(gff_id);
                 }
             }
-        }
-        for (member, anchors) in buckets.drain(..) {
-            search_list
-                .entry(member)
-                .or_default()
-                .searches
-                .push(GeneSearch {
-                    node: node_idx,
-                    sequence: query_seq,
-                    anchors: anchors.into_iter().collect(),
-                });
-        }
-    }
+            for genome in map.values_mut() {
+                genome.conflicts.sort_unstable();
+                genome.conflicts.dedup();
+            }
+            map
+        })
+        .collect();
 
-    for genome in search_list.values_mut() {
-        genome.conflicts.sort_unstable();
-        genome.conflicts.dedup();
+    let total_genomes: usize = shard_maps.iter().map(HashMap::len).sum();
+    let mut search_list = HashMap::with_capacity(total_genomes);
+    for shard_map in shard_maps {
+        search_list.extend(shard_map);
     }
 
     Ok(search_list)
@@ -1720,25 +1954,79 @@ fn load_merged_sequences(
     graph: &Graph<GeneNode, GeneEdge>,
     gene_data_file: &str,
 ) -> Result<MergedSequences> {
-    let mut packed_ids: crate::reference::fxhash::HashMap<(u32, u32, u32), (NodeIndex, bool)> =
-        Default::default();
-    let mut other_ids: crate::reference::fxhash::HashMap<&str, (NodeIndex, bool)> =
-        Default::default();
-    for node in graph.node_indices() {
-        if graph[node].centroid.len() > 1 || graph[node].merged_dna {
-            for id in &graph[node].seq_ids {
-                let duplicate = if let Some(key) = crate::network::parse_packed_seq_id(id) {
-                    packed_ids.insert(key, (node, false)).is_some()
-                } else {
-                    other_ids.insert(id.as_str(), (node, false)).is_some()
-                };
-                if duplicate {
-                    anyhow::bail!("Sequence {} belongs to multiple merged nodes", id);
+    const MERGED_SHARDS: usize = 64;
+
+    let merged_nodes: Vec<NodeIndex> = graph
+        .node_indices()
+        .filter(|&node| graph[node].centroid.len() > 1 || graph[node].merged_dna)
+        .collect();
+    if merged_nodes.is_empty() {
+        return Ok(MergedSequences::default());
+    }
+
+    let node_chunk_size = merged_nodes
+        .len()
+        .div_ceil(rayon::current_num_threads().max(1))
+        .max(1);
+    let extracted: Vec<(Vec<Vec<((u32, u32, u32), NodeIndex)>>, Vec<(&str, NodeIndex)>)> =
+        merged_nodes
+            .par_chunks(node_chunk_size)
+            .map(|chunk| {
+                let mut packed_by_shard: Vec<Vec<((u32, u32, u32), NodeIndex)>> =
+                    (0..MERGED_SHARDS).map(|_| Vec::new()).collect();
+                let mut other = Vec::new();
+                for &node in chunk {
+                    for id in &graph[node].seq_ids {
+                        if let Some(key) = crate::network::parse_packed_seq_id(id) {
+                            packed_by_shard[(key.0 as usize) % MERGED_SHARDS].push((key, node));
+                        } else {
+                            other.push((id.as_str(), node));
+                        }
+                    }
                 }
+                (packed_by_shard, other)
+            })
+            .collect();
+
+    let packed_shards: Result<Vec<crate::reference::fxhash::HashMap<(u32, u32, u32), NodeIndex>>> =
+        (0..MERGED_SHARDS)
+            .into_par_iter()
+            .map(|s| {
+                let cap: usize = extracted.iter().map(|(p, _)| p[s].len()).sum();
+                let mut map: crate::reference::fxhash::HashMap<(u32, u32, u32), NodeIndex> =
+                    crate::reference::fxhash::HashMap::with_capacity_and_hasher(
+                        cap,
+                        Default::default(),
+                    );
+                for (p, _) in &extracted {
+                    for &(key, node) in &p[s] {
+                        if map.insert(key, node).is_some() {
+                            anyhow::bail!(
+                                "Sequence {}_{}_{} belongs to multiple merged nodes",
+                                key.0,
+                                key.1,
+                                key.2
+                            );
+                        }
+                    }
+                }
+                Ok(map)
+            })
+            .collect();
+    let packed_shards = packed_shards?;
+
+    let mut other_ids: crate::reference::fxhash::HashMap<&str, NodeIndex> = Default::default();
+    for (_, other) in &extracted {
+        for &(id, node) in other {
+            if other_ids.insert(id, node).is_some() {
+                anyhow::bail!("Sequence {} belongs to multiple merged nodes", id);
             }
         }
     }
-    let total_merged = packed_ids.len() + other_ids.len();
+    drop(extracted);
+
+    let total_merged: usize =
+        packed_shards.iter().map(|s| s.len()).sum::<usize>() + other_ids.len();
     if total_merged == 0 {
         return Ok(MergedSequences::default());
     }
@@ -1752,163 +2040,223 @@ fn load_merged_sequences(
         }
     };
     let mut dna_index: crate::reference::fxhash::HashMap<String, u32> = Default::default();
-    let mut entries: crate::reference::fxhash::HashMap<(usize, NodeIndex), u32> =
-        Default::default();
-    let mut max_member = 0usize;
-    let mut found_count = 0usize;
 
-    if has_header {
-        let body_start = lines.position();
-        drop(lines);
-        let ranges = crate::line_reader::line_chunks(
-            gene_data_file,
-            body_start,
-            rayon::current_num_threads().min(4),
-        )?;
-        let packed_ref = &packed_ids;
-        let other_ref = &other_ids;
-        struct MergedChunk {
-            pool: Vec<String>,
-            rows: Vec<(Option<(u32, u32, u32)>, Option<String>, usize, NodeIndex, u32)>,
-        }
-        let chunks: Vec<Result<MergedChunk>> = ranges
-            .into_par_iter()
-            .map(|(start, end)| {
-                let mut local_index: crate::reference::fxhash::HashMap<String, u32> =
-                    Default::default();
-                let mut rows = Vec::new();
-                let mut reader = LineReader::open_range(gene_data_file, start, end)?;
-                while let Some(line) = reader.next_line() {
-                    let line = line?;
-                    let mut fields = [""; 7];
-                    let mut field_count = 0;
-                    for f in line.splitn(7, ',') {
-                        fields[field_count] = f;
-                        field_count += 1;
-                    }
-                    if field_count < 6 {
-                        anyhow::bail!("Invalid gene metadata in {}", gene_data_file);
-                    }
-                    let packed = crate::network::parse_packed_seq_id(fields[2]);
-                    let node = if let Some(key) = packed {
-                        packed_ref.get(&key).map(|&(n, _)| n)
-                    } else {
-                        other_ref.get(fields[2]).map(|&(n, _)| n)
-                    };
-                    let Some(node) = node else {
-                        continue;
-                    };
-                    let member: usize = if let Some((m, _, _)) = packed {
-                        m as usize
-                    } else {
-                        fields[2]
-                            .split('_')
-                            .next()
-                            .context("Missing member in sequence ID")?
-                            .parse()?
-                    };
-                    let seq = fields[5];
-                    let local_id = if let Some(&id) = local_index.get(seq) {
-                        id
-                    } else {
-                        let id = u32::try_from(local_index.len())
-                            .context("Too many unique merged DNA sequences")?;
-                        local_index.insert(seq.to_string(), id);
-                        id
-                    };
-                    rows.push((
-                        packed,
-                        if packed.is_some() {
-                            None
-                        } else {
-                            Some(fields[2].to_string())
-                        },
-                        member,
-                        node,
-                        local_id,
-                    ));
-                }
-                let mut pool = vec![String::new(); local_index.len()];
-                for (seq, id) in local_index {
-                    pool[id as usize] = seq;
-                }
-                Ok(MergedChunk { pool, rows })
-            })
-            .collect();
+    if !has_header {
+        anyhow::bail!("Missing gene metadata for merged nodes");
+    }
 
-        for chunk in chunks {
-            let chunk = chunk?;
-            let mut remap: Vec<u32> = Vec::with_capacity(chunk.pool.len());
-            for seq in chunk.pool {
-                let id = if let Some(&id) = dna_index.get(seq.as_str()) {
-                    id
+    let body_start = lines.position();
+    drop(lines);
+    let ranges = crate::line_reader::line_chunks(
+        gene_data_file,
+        body_start,
+        rayon::current_num_threads().min(32),
+    )?;
+    let packed_ref = &packed_shards;
+    let other_ref = &other_ids;
+    type MergedRow = (Option<(u32, u32, u32)>, Option<String>, usize, NodeIndex, u32);
+    struct MergedChunk {
+        pool: Vec<String>,
+        by_shard: Vec<Vec<MergedRow>>,
+    }
+    let chunks: Result<Vec<MergedChunk>> = ranges
+        .into_par_iter()
+        .map(|(start, end)| {
+            let mut local_index: crate::reference::fxhash::HashMap<String, u32> =
+                Default::default();
+            let mut by_shard: Vec<Vec<MergedRow>> =
+                (0..MERGED_SHARDS).map(|_| Vec::new()).collect();
+            let mut reader = LineReader::open_range(gene_data_file, start, end)?;
+            while let Some(line) = reader.next_line() {
+                let line = line?;
+                let mut fields = [""; 7];
+                let mut field_count = 0;
+                for f in line.splitn(7, ',') {
+                    fields[field_count] = f;
+                    field_count += 1;
+                }
+                if field_count < 6 {
+                    anyhow::bail!("Invalid gene metadata in {}", gene_data_file);
+                }
+                let packed = crate::network::parse_packed_seq_id(fields[2]);
+                let node = if let Some(key) = packed {
+                    packed_ref[(key.0 as usize) % MERGED_SHARDS]
+                        .get(&key)
+                        .copied()
                 } else {
-                    let id = u32::try_from(dna_index.len())
-                        .context("Too many unique merged DNA sequences")?;
-                    dna_index.insert(seq, id);
-                    id
+                    other_ref.get(fields[2]).copied()
                 };
-                remap.push(id);
-            }
-            for (packed, other_id, member, node, local_id) in chunk.rows {
-                let slot = if let Some(key) = packed {
-                    packed_ids.get_mut(&key)
-                } else {
-                    other_ids.get_mut(other_id.as_deref().unwrap_or(""))
-                };
-                let Some((_, seen)) = slot else {
+                let Some(node) = node else {
                     continue;
                 };
-                if *seen {
-                    anyhow::bail!("Duplicate gene metadata for sequence in merged node");
-                }
-                *seen = true;
-                found_count += 1;
-                if member > max_member {
-                    max_member = member;
-                }
-                let key = (member, node);
-                match entries.entry(key) {
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(remap[local_id as usize]);
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        let representative = graph[node]
-                            .dna
-                            .get(graph[node].max_len_id)
-                            .context("Missing merged-node representative")?;
-                        let dna_id = if let Some(&id) = dna_index.get(representative.as_str()) {
-                            id
-                        } else {
-                            let id = u32::try_from(dna_index.len())
-                                .context("Too many unique merged DNA sequences")?;
-                            dna_index.insert(representative.clone(), id);
-                            id
-                        };
-                        *entry.get_mut() = dna_id;
-                    }
-                }
+                let member: usize = if let Some((m, _, _)) = packed {
+                    m as usize
+                } else {
+                    fields[2]
+                        .split('_')
+                        .next()
+                        .context("Missing member in sequence ID")?
+                        .parse()?
+                };
+                let seq = fields[5];
+                let local_id = if let Some(&id) = local_index.get(seq) {
+                    id
+                } else {
+                    let id = u32::try_from(local_index.len())
+                        .context("Too many unique merged DNA sequences")?;
+                    local_index.insert(seq.to_string(), id);
+                    id
+                };
+                by_shard[member % MERGED_SHARDS].push((
+                    packed,
+                    if packed.is_some() {
+                        None
+                    } else {
+                        Some(fields[2].to_string())
+                    },
+                    member,
+                    node,
+                    local_id,
+                ));
             }
+            let mut pool = vec![String::new(); local_index.len()];
+            for (seq, id) in local_index {
+                pool[id as usize] = seq;
+            }
+            Ok(MergedChunk { pool, by_shard })
+        })
+        .collect();
+    let chunks = chunks?;
+
+    // Intern unique DNA sequences across chunks into a single global pool.
+    let mut remaps: Vec<Vec<u32>> = Vec::with_capacity(chunks.len());
+    for chunk in &chunks {
+        let mut remap = Vec::with_capacity(chunk.pool.len());
+        for seq in &chunk.pool {
+            let id = if let Some(&id) = dna_index.get(seq.as_str()) {
+                id
+            } else {
+                let id = u32::try_from(dna_index.len())
+                    .context("Too many unique merged DNA sequences")?;
+                if id == u32::MAX {
+                    anyhow::bail!("Too many unique merged DNA sequences");
+                }
+                dna_index.insert(seq.clone(), id);
+                id
+            };
+            remap.push(id);
+        }
+        remaps.push(remap);
+    }
+
+    // Merge duplicate checks, per-(member, node) deduplication, and per-member
+    // sorting in parallel across all 64 genome shards.
+    let shard_results: Result<Vec<(usize, usize, Vec<(usize, Vec<(NodeIndex, u32)>)>)>> =
+        (0..MERGED_SHARDS)
+            .into_par_iter()
+            .map(|s| {
+                let expected = packed_shards[s].len();
+                let mut seen_packed: crate::reference::fxhash::HashSet<(u32, u32, u32)> =
+                    crate::reference::fxhash::HashSet::with_capacity_and_hasher(
+                        expected,
+                        Default::default(),
+                    );
+                let mut seen_other: crate::reference::fxhash::HashSet<&str> = Default::default();
+                let mut entries: crate::reference::fxhash::HashMap<(usize, NodeIndex), u32> =
+                    crate::reference::fxhash::HashMap::with_capacity_and_hasher(
+                        expected,
+                        Default::default(),
+                    );
+                let mut found = 0usize;
+                let mut max_member = 0usize;
+                for (chunk_idx, chunk) in chunks.iter().enumerate() {
+                    let remap = &remaps[chunk_idx];
+                    for (packed, other_id, member, node, local_id) in &chunk.by_shard[s] {
+                        let is_new = if let Some(key) = packed {
+                            seen_packed.insert(*key)
+                        } else {
+                            seen_other.insert(other_id.as_deref().unwrap_or(""))
+                        };
+                        if !is_new {
+                            anyhow::bail!("Duplicate gene metadata for sequence in merged node");
+                        }
+                        found += 1;
+                        if *member > max_member {
+                            max_member = *member;
+                        }
+                        let key = (*member, *node);
+                        match entries.entry(key) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(remap[*local_id as usize]);
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                // Sentinel: resolve to graph[node].dna[max_len_id] below.
+                                *slot.get_mut() = u32::MAX;
+                            }
+                        }
+                    }
+                }
+                let mut grouped: crate::reference::fxhash::HashMap<usize, Vec<(NodeIndex, u32)>> =
+                    Default::default();
+                for ((member, node), dna_id) in entries {
+                    grouped.entry(member).or_default().push((node, dna_id));
+                }
+                let mut out = Vec::with_capacity(grouped.len());
+                for (member, mut list) in grouped {
+                    list.sort_unstable_by_key(|(n, _)| n.index());
+                    list.shrink_to_fit();
+                    out.push((member, list));
+                }
+                Ok((found, max_member, out))
+            })
+            .collect();
+    let shard_results = shard_results?;
+    drop(chunks);
+    drop(packed_shards);
+    drop(other_ids);
+
+    let mut found_count = 0usize;
+    let mut max_member = 0usize;
+    for &(f, m, _) in &shard_results {
+        found_count += f;
+        if m > max_member {
+            max_member = m;
         }
     }
     if found_count != total_merged {
         anyhow::bail!("Missing gene metadata for merged nodes");
     }
-    drop(packed_ids);
-    drop(other_ids);
+
+    let mut by_member: Vec<Vec<(NodeIndex, u32)>> = vec![Vec::new(); max_member + 1];
+    for (_, _, grouped) in shard_results {
+        for (member, mut list) in grouped {
+            for (node, dna_id) in &mut list {
+                if *dna_id == u32::MAX {
+                    let representative = graph[*node]
+                        .dna
+                        .get(graph[*node].max_len_id)
+                        .context("Missing merged-node representative")?;
+                    let id = if let Some(&id) = dna_index.get(representative.as_str()) {
+                        id
+                    } else {
+                        let id = u32::try_from(dna_index.len())
+                            .context("Too many unique merged DNA sequences")?;
+                        if id == u32::MAX {
+                            anyhow::bail!("Too many unique merged DNA sequences");
+                        }
+                        dna_index.insert(representative.clone(), id);
+                        id
+                    };
+                    *dna_id = id;
+                }
+            }
+            by_member[member] = list;
+        }
+    }
 
     let mut dna_pool = vec![String::new(); dna_index.len()];
     for (seq, id) in dna_index {
         dna_pool[id as usize] = seq;
-    }
-
-    let mut by_member: Vec<Vec<(NodeIndex, u32)>> = vec![Vec::new(); max_member + 1];
-    for ((member, node), dna_id) in entries {
-        by_member[member].push((node, dna_id));
-    }
-    for member_entries in &mut by_member {
-        member_entries.sort_unstable_by_key(|(n, _)| n.index());
-        member_entries.shrink_to_fit();
     }
 
     Ok(MergedSequences {
@@ -1963,13 +2311,270 @@ fn apply_precomputed_conflicts(
     genomes: &mut [GenomeHits],
     remove_by_consensus: bool,
 ) -> Result<()> {
+    let bound = petgraph::visit::NodeIndexable::node_bound(graph);
+    let mut rejected_by_member: Vec<(usize, Vec<NodeIndex>)> = Vec::new();
+    let mut affected_node_members: crate::reference::fxhash::HashMap<
+        NodeIndex,
+        crate::reference::fxhash::HashSet<usize>,
+    > = Default::default();
+    let mut affected_flags = vec![false; bound];
+
     for (member, genome) in genomes.iter().enumerate() {
+        if genome.rejected_members.is_empty() {
+            continue;
+        }
+        let mut seen: crate::reference::fxhash::HashSet<NodeIndex> = Default::default();
+        let mut nodes = Vec::new();
         for &node in &genome.rejected_members {
-            if graph[node].members.contains(&member) {
-                crate::merge_nodes::remove_member_from_node(graph, node, member)?;
+            if graph.node_weight(node).is_some()
+                && graph[node].members.contains(&member)
+                && seen.insert(node)
+            {
+                nodes.push(node);
+                affected_flags[node.index()] = true;
+                affected_node_members
+                    .entry(node)
+                    .or_default()
+                    .insert(member);
+            }
+        }
+        if !nodes.is_empty() {
+            rejected_by_member.push((member, nodes));
+        }
+    }
+    if rejected_by_member.is_empty() {
+        return finalize_conflict_deletions(graph, genomes, remove_by_consensus);
+    }
+
+    // Map affected member -> slot in `rejected_by_member`.
+    let mut member_slot = vec![u32::MAX; genomes.len()];
+    for (slot, &(member, _)) in rejected_by_member.iter().enumerate() {
+        member_slot[member] = slot as u32;
+    }
+
+    // Collect every graph edge touching at least one affected node.
+    let touched_edges: Vec<(EdgeIndex, NodeIndex, NodeIndex)> = graph
+        .edge_references()
+        .filter_map(|e| {
+            let (u, v) = (e.source(), e.target());
+            (affected_flags[u.index()] || affected_flags[v.index()]).then_some((e.id(), u, v))
+        })
+        .collect();
+
+    // Extract each affected genome's initial incident edges in parallel.
+    let edge_chunk_size = touched_edges
+        .len()
+        .div_ceil(rayon::current_num_threads().max(1))
+        .max(1);
+    let extracted_edges: Vec<Vec<(u32, NodeIndex, NodeIndex)>> = {
+        let graph_ref = &*graph;
+        let affected_ref = &affected_node_members;
+        let slot_ref = &member_slot;
+        touched_edges
+            .par_chunks(edge_chunk_size)
+            .map(|chunk| {
+                let mut local = Vec::new();
+                let mut emitted: crate::reference::fxhash::HashSet<usize> = Default::default();
+                for &(eid, u, v) in chunk {
+                    let members = &graph_ref[eid].members;
+                    emitted.clear();
+                    for endpoint in [u, v] {
+                        let Some(rej) = affected_ref.get(&endpoint) else {
+                            continue;
+                        };
+                        if rej.len() <= members.len() {
+                            for &m in rej {
+                                if members.contains(&m) && emitted.insert(m) {
+                                    local.push((slot_ref[m], u, v));
+                                }
+                            }
+                        } else {
+                            for &m in members {
+                                if rej.contains(&m) && emitted.insert(m) {
+                                    local.push((slot_ref[m], u, v));
+                                }
+                            }
+                        }
+                    }
+                }
+                local
+            })
+            .collect()
+    };
+
+    let mut per_genome_edges: Vec<Vec<(NodeIndex, NodeIndex)>> =
+        vec![Vec::new(); rejected_by_member.len()];
+    for chunk in extracted_edges {
+        for (slot, u, v) in chunk {
+            per_genome_edges[slot as usize].push((u, v));
+        }
+    }
+
+    // Simulate each genome's member removals in parallel on its local subgraph,
+    // producing exact edge add/remove ops in `rejected_members` order.
+    enum EdgeOp {
+        Add(NodeIndex, NodeIndex),
+        Remove(NodeIndex, NodeIndex),
+    }
+    let per_genome_ops: Vec<Vec<EdgeOp>> = rejected_by_member
+        .par_iter()
+        .zip(per_genome_edges.into_par_iter())
+        .map(|((_, nodes), init_edges)| {
+            let mut adj: crate::reference::fxhash::HashMap<NodeIndex, Vec<NodeIndex>> =
+                Default::default();
+            for (u, v) in init_edges {
+                adj.entry(u).or_default().push(v);
+                if u != v {
+                    adj.entry(v).or_default().push(u);
+                }
+            }
+            let mut ops = Vec::new();
+            let mut nbs = Vec::new();
+            for &u in nodes {
+                let Some(mut incident) = adj.remove(&u) else {
+                    continue;
+                };
+                incident.sort_unstable();
+                incident.dedup();
+                nbs.clear();
+                for &nb in &incident {
+                    if nb != u {
+                        nbs.push(nb);
+                    }
+                }
+                for (i, &first) in nbs.iter().enumerate() {
+                    for &second in &nbs[i + 1..] {
+                        ops.push(EdgeOp::Add(first, second));
+                        adj.entry(first).or_default().push(second);
+                        adj.entry(second).or_default().push(first);
+                    }
+                }
+                for &nb in &incident {
+                    ops.push(EdgeOp::Remove(u, nb));
+                    if nb != u {
+                        if let Some(list) = adj.get_mut(&nb) {
+                            list.retain(|&x| x != u);
+                        }
+                    }
+                }
+            }
+            ops
+        })
+        .collect();
+
+    // Build an O(1) lookup for every endpoint pair touched by any EdgeOp
+    // (including pre-existing edges between two non-rejected neighbors).
+    let mut op_pairs: crate::reference::fxhash::HashSet<(NodeIndex, NodeIndex)> =
+        Default::default();
+    for ops in &per_genome_ops {
+        for op in ops {
+            let (a, b) = match *op {
+                EdgeOp::Add(a, b) | EdgeOp::Remove(a, b) => (a, b),
+            };
+            op_pairs.insert((a.min(b), a.max(b)));
+        }
+    }
+    let mut edge_map: crate::reference::fxhash::HashMap<(NodeIndex, NodeIndex), Vec<EdgeIndex>> =
+        crate::reference::fxhash::HashMap::with_capacity_and_hasher(
+            op_pairs.len(),
+            Default::default(),
+        );
+    for e in graph.edge_references() {
+        let (u, v) = (e.source(), e.target());
+        let key = (u.min(v), u.max(v));
+        if op_pairs.contains(&key) {
+            edge_map.entry(key).or_default().push(e.id());
+        }
+    }
+
+    // Replay edge ops sequentially in exact ascending `member` order to preserve
+    // exact `insertion_order` and parallel-edge semantics.
+    for (&(member, _), ops) in rejected_by_member.iter().zip(&per_genome_ops) {
+        for op in ops {
+            match *op {
+                EdgeOp::Add(first, second) => {
+                    let key = (first.min(second), first.max(second));
+                    let entry = edge_map.entry(key).or_default();
+                    let existing = if entry.len() == 1 {
+                        Some(entry[0])
+                    } else if entry.len() > 1 {
+                        graph.find_edge(first, second)
+                    } else {
+                        None
+                    };
+                    if let Some(eid) = existing {
+                        let data = &mut graph[eid];
+                        data.members.insert(member);
+                        data.size = data.members.len();
+                    } else {
+                        let eid = crate::network::add_ordered_edge(
+                            graph,
+                            first,
+                            second,
+                            GeneEdge {
+                                size: 1,
+                                members: BTreeSet::from([member]),
+                                ..Default::default()
+                            },
+                        );
+                        entry.push(eid);
+                    }
+                }
+                EdgeOp::Remove(u, nb) => {
+                    let key = (u.min(nb), u.max(nb));
+                    if let Some(list) = edge_map.get_mut(&key) {
+                        list.retain(|&eid| {
+                            let empty = match graph.edge_weight_mut(eid) {
+                                Some(data) => {
+                                    data.members.remove(&member);
+                                    data.size = data.members.len();
+                                    data.members.is_empty()
+                                }
+                                None => return false,
+                            };
+                            if empty {
+                                graph.remove_edge(eid);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                }
             }
         }
     }
+
+    // Batch `members` updates and run a single parallel `seq_ids.retain` per affected node.
+    let mut seq_tasks: Vec<(
+        NodeIndex,
+        HashSet<String>,
+        crate::reference::fxhash::HashSet<usize>,
+    )> = affected_node_members
+        .into_iter()
+        .map(|(node, removed)| {
+            for &m in &removed {
+                graph[node].members.remove(&m);
+            }
+            graph[node].size = graph[node].members.len();
+            let seq_ids = std::mem::take(&mut graph[node].seq_ids);
+            (node, seq_ids, removed)
+        })
+        .collect();
+    seq_tasks.par_iter_mut().for_each(|(_, seq_ids, removed)| {
+        seq_ids.retain(|seq_id| {
+            seq_id
+                .split('_')
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|m| !removed.contains(&m))
+                .unwrap_or(true)
+        });
+    });
+    for (node, seq_ids, _) in seq_tasks {
+        graph[node].seq_ids = seq_ids;
+    }
+
     finalize_conflict_deletions(graph, genomes, remove_by_consensus)
 }
 
@@ -2127,7 +2732,7 @@ mod tests {
             path,
             &GenomeSearch {
                 conflicts: vec![(node, "split")],
-                searches: Vec::new(),
+                ..Default::default()
             },
             &MergedSequences::default(),
             0,
@@ -2406,25 +3011,26 @@ mod tests {
             "##gff-version 3\ncontig\ttest\tCDS\t1\t9\t.\t+\t0\tID=first\ncontig\ttest\tCDS\t20\t28\t.\t+\t0\tID=last\n##FASTA\n>contig\nATGAAATAGCCCCCCCCCCATGAAATAG\n")?;
         let unchanged = NodeIndex::new(8);
         let merged = NodeIndex::new(9);
-        let search = GenomeSearch {
+        let mut search = GenomeSearch {
             conflicts: vec![
                 (unchanged, "first"),
                 (unchanged, "last"),
                 (merged, "first"),
                 (merged, "last"),
             ],
-            searches: (0..16)
-                .map(|node| GeneSearch {
-                    node: NodeIndex::new(20 + node),
-                    sequence: if node % 2 == 0 {
-                        "ATGAAATAG"
-                    } else {
-                        "CCCCCCCCC"
-                    },
-                    anchors: Box::new(["first", "last"]),
-                })
-                .collect(),
+            ..Default::default()
         };
+        for node in 0..16 {
+            search.push_search(
+                NodeIndex::new(20 + node),
+                if node % 2 == 0 {
+                    "ATGAAATAG"
+                } else {
+                    "CCCCCCCCC"
+                },
+                &["first", "last"],
+            );
+        }
         let merged_sequences =
             MergedSequences::from_map(HashMap::from([((0, merged), "ATGAAATAG".into())]));
         let options = RefindOptions {
@@ -2775,7 +3381,10 @@ mod tests {
         ]);
         let searches = build_search_list(&graph, &ids)?;
         assert_eq!(searches[&0].searches.len(), 1);
-        assert_eq!(&*searches[&0].searches[0].anchors, &["first", "second"]);
+        assert_eq!(
+            searches[&0].searches[0].anchors(&searches[&0].anchor_pool),
+            &["first", "second"]
+        );
         assert_eq!(searches[&1].searches.len(), 1);
         Ok(())
     }
@@ -2869,11 +3478,8 @@ mod tests {
         let gff = dir.path().join("isolate.gff");
         let sequence = format!("{}CTATTTCAT{}", "C".repeat(60), "C".repeat(30));
         std::fs::write(&gff, format!("##gff-version 3\ncontig\ttest\tCDS\t1\t3\t.\t+\t0\tID=far\ncontig\ttest\tCDS\t75\t77\t.\t+\t0\tID=near\n##FASTA\n>contig\n{sequence}\n"))?;
-        let search = GeneSearch {
-            node: petgraph::graph::NodeIndex::new(0),
-            sequence: "ATGAAATAG",
-            anchors: Box::new(["far"]),
-        };
+        let mut far_search = GenomeSearch::default();
+        far_search.push_search(petgraph::graph::NodeIndex::new(0), "ATGAAATAG", &["far"]);
         let options = RefindOptions {
             search_radius: 20,
             prop_match: 0.8,
@@ -2886,10 +3492,7 @@ mod tests {
         };
         assert!(search_gff_file(
             gff.to_str().unwrap(),
-            &GenomeSearch {
-                searches: vec![search],
-                ..Default::default()
-            },
+            &far_search,
             &MergedSequences::default(),
             0,
             &options,
@@ -2898,17 +3501,15 @@ mod tests {
         )?
         .hits
         .is_empty());
-        let search = GeneSearch {
-            node: petgraph::graph::NodeIndex::new(0),
-            sequence: "ATGAAATAG",
-            anchors: Box::new(["far", "near"]),
-        };
+        let mut both_search = GenomeSearch::default();
+        both_search.push_search(
+            petgraph::graph::NodeIndex::new(0),
+            "ATGAAATAG",
+            &["far", "near"],
+        );
         let hits = search_gff_file(
             gff.to_str().unwrap(),
-            &GenomeSearch {
-                searches: vec![search],
-                ..Default::default()
-            },
+            &both_search,
             &MergedSequences::default(),
             0,
             &options,
@@ -2931,27 +3532,14 @@ mod tests {
             &gff,
             "##gff-version 3\ncontig\ttest\tCDS\t1\t3\t.\t+\t0\tID=anchor\n##FASTA\n>contig\nATGAAATAG\n",
         )?;
-        let anchors: Box<[&str]> = Box::new(["anchor"]);
-        let searches = vec![
-            GeneSearch {
-                node: NodeIndex::new(4),
-                sequence: "ATGAAATAG",
-                anchors: anchors.clone(),
-            },
-            GeneSearch {
-                node: NodeIndex::new(2),
-                sequence: "ATGAAATAG",
-                anchors,
-            },
-        ];
+        let mut genome_search = GenomeSearch::default();
+        genome_search.push_search(NodeIndex::new(4), "ATGAAATAG", &["anchor"]);
+        genome_search.push_search(NodeIndex::new(2), "ATGAAATAG", &["anchor"]);
         let progress = ProgressBar::new(2);
         progress.set_draw_target(indicatif::ProgressDrawTarget::hidden());
         let hits = search_gff_file(
             gff.to_str().unwrap(),
-            &GenomeSearch {
-                searches,
-                ..Default::default()
-            },
+            &genome_search,
             &MergedSequences::default(),
             0,
             &RefindOptions {

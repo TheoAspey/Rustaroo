@@ -282,16 +282,7 @@ impl PendingNetwork {
 
     pub fn collapse(self) -> Result<(Graph<GeneNode, GeneEdge>, CompactCentroidMap)> {
         let Self((mut graph, contexts, ids)) = self;
-        crate::clean_network::collapse_paralogs_with(&mut graph, &contexts, |graph, copies| {
-            let (source, rest) = copies.split_first().expect("nonempty paralog group");
-            for &(node, _) in rest {
-                let (first, copy) = graph.index_twice_mut(source.0, node);
-                copy.dna.clone_from(&first.dna);
-                copy.protein.clone_from(&first.protein);
-                copy.annotation.clone_from(&first.annotation);
-                copy.description.clone_from(&first.description);
-            }
-        })?;
+        crate::clean_network::collapse_paralogs_deferred(&mut graph, &contexts)?;
         Ok((graph, ids))
     }
 }

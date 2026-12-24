@@ -14,6 +14,269 @@ pub(crate) fn next_creation_order(graph: &Graph<GeneNode, GeneEdge>) -> usize {
         .map_or(0, |id| id + 1)
 }
 
+pub(crate) struct ParalogPayload {
+    pub dna: Vec<String>,
+    pub protein: Vec<String>,
+    pub annotation: String,
+    pub description: String,
+}
+
+pub(crate) fn merge_paralog_cluster_in_creation_order(
+    graph: &mut Graph<GeneNode, GeneEdge>,
+    cluster: &[NodeIndex],
+    payload: &ParalogPayload,
+    next_order: &mut usize,
+) -> Result<NodeIndex> {
+    if cluster.is_empty() {
+        anyhow::bail!("Cannot merge empty cluster");
+    }
+    let mut cluster = cluster.to_vec();
+    for &node in &cluster {
+        if graph.node_weight(node).is_none() {
+            anyhow::bail!("Cannot merge deleted graph node {}", node.index());
+        }
+    }
+    cluster.sort_by_key(|&node| graph[node].size);
+    let centroid = graph[cluster[0]]
+        .centroid
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    if !centroid.is_empty() {
+        if payload.dna.is_empty() {
+            anyhow::bail!("Missing DNA sequence for centroid {}", centroid);
+        }
+        if payload.protein.is_empty() {
+            anyhow::bail!("Missing protein sequence for centroid {}", centroid);
+        }
+    }
+
+    let mut total_seq_ids = 0usize;
+    let mut total_lengths = 0usize;
+    for &node_idx in &cluster {
+        let node = &graph[node_idx];
+        total_seq_ids += node.seq_ids.len();
+        total_lengths += node.lengths.len();
+    }
+
+    let cluster_set: crate::reference::fxhash::HashSet<NodeIndex> =
+        cluster.iter().copied().collect();
+    let mut merged = GeneNode::default();
+    merged.lengths.reserve(total_lengths);
+
+    if let Some(&largest_seq_node) = cluster.iter().max_by_key(|&&n| graph[n].seq_ids.len()) {
+        merged.seq_ids = std::mem::take(&mut graph[largest_seq_node].seq_ids);
+        if total_seq_ids > merged.seq_ids.len() {
+            merged.seq_ids.reserve(total_seq_ids - merged.seq_ids.len());
+        }
+    }
+
+    for &node_idx in &cluster {
+        let node = &mut graph[node_idx];
+        if node.members.len() > merged.members.len() {
+            std::mem::swap(&mut merged.members, &mut node.members);
+        }
+        if node.members.len() == 1 {
+            if let Some(m) = node.members.pop_first() {
+                merged.members.insert(m);
+            }
+        } else {
+            merged.members.append(&mut node.members);
+        }
+        if !node.seq_ids.is_empty() {
+            merged.seq_ids.extend(node.seq_ids.drain());
+        }
+        merged.lengths.append(&mut node.lengths);
+        merged.has_end |= node.has_end;
+        merged.paralog |= node.paralog;
+        if node.long_centroid_id > merged.long_centroid_id {
+            merged.long_centroid_id = std::mem::take(&mut node.long_centroid_id);
+        }
+        merged.merged_dna |= node.merged_dna;
+    }
+
+    if !centroid.is_empty() {
+        merged.centroid.push(centroid);
+        merged.dna.push(payload.dna[0].clone());
+        merged.protein.push(payload.protein[0].clone());
+    }
+    if payload.dna.len() > 1 {
+        append_unique(&mut merged.dna, payload.dna[1..].to_vec());
+    }
+    if payload.protein.len() > 1 {
+        append_unique(&mut merged.protein, payload.protein[1..].to_vec());
+    }
+    merged.annotation = dedup_semicolon_tokens(&payload.annotation);
+    merged.description = dedup_semicolon_tokens(&payload.description);
+    merged.size = merged.members.len();
+    if !merged.dna.is_empty() {
+        merged.max_len_id = merged
+            .dna
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, sequence)| sequence.len())
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+    }
+
+    let actual_idx = contract_cluster_edges(graph, &cluster, &cluster_set, merged);
+    graph[actual_idx].creation_order = *next_order;
+    *next_order += 1;
+    Ok(actual_idx)
+}
+
+fn dedup_semicolon_tokens(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut seen: crate::reference::fxhash::HashSet<&str> = Default::default();
+    for part in s.split(';') {
+        if !part.is_empty() && seen.insert(part) {
+            if !out.is_empty() {
+                out.push(';');
+            }
+            out.push_str(part);
+        }
+    }
+    out
+}
+
+fn append_unique(values: &mut Vec<String>, extra: Vec<String>) {
+    if !extra.is_empty() {
+        let mut seen: crate::reference::fxhash::HashSet<&String> = values.iter().collect();
+        let keep: Vec<_> = extra.iter().map(|value| seen.insert(value)).collect();
+        values.extend(
+            extra
+                .into_iter()
+                .zip(keep)
+                .filter_map(|(value, unique)| unique.then_some(value)),
+        );
+    }
+}
+
+fn contract_cluster_edges(
+    graph: &mut Graph<GeneNode, GeneEdge>,
+    cluster: &[NodeIndex],
+    cluster_set: &crate::reference::fxhash::HashSet<NodeIndex>,
+    merged: GeneNode,
+) -> NodeIndex {
+    let mut neighbor_positions: crate::reference::fxhash::HashMap<NodeIndex, usize> =
+        Default::default();
+    let mut neighbor_edges = Vec::<(NodeIndex, GeneEdge)>::new();
+    let mut neighbor_edge_counts = Vec::<usize>::new();
+    let mut edges_to_remove = Vec::<(u64, petgraph::graph::EdgeIndex, NodeIndex)>::new();
+    let mut adjacency = Vec::new();
+
+    for &node_idx in cluster {
+        ordered_edges(graph, node_idx, &mut adjacency);
+        for &(order, edge, neighbor) in &adjacency {
+            if cluster_set.contains(&neighbor) {
+                if node_idx <= neighbor {
+                    edges_to_remove.push((order, edge, neighbor));
+                }
+                continue;
+            }
+            edges_to_remove.push((order, edge, neighbor));
+            match neighbor_positions.entry(neighbor) {
+                // External edges are removed with the cluster: move them.
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(neighbor_edges.len());
+                    neighbor_edges.push((neighbor, std::mem::take(&mut graph[edge])));
+                    neighbor_edge_counts.push(1);
+                }
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    let idx = *slot.get();
+                    neighbor_edge_counts[idx] += 1;
+                    let data = &mut neighbor_edges[idx].1;
+                    let src = &mut graph[edge].members;
+                    if src.len() > data.members.len() {
+                        std::mem::swap(&mut data.members, src);
+                    }
+                    if src.len() == 1 {
+                        if let Some(m) = src.pop_first() {
+                            data.members.insert(m);
+                        }
+                    } else {
+                        data.members.append(src);
+                    }
+                    data.size = data.members.len();
+                }
+            }
+        }
+    }
+
+    // When a high-degree neighbor has both many edges into `cluster` and many
+    // interleaved surviving edges, per-edge `StableGraph::remove_edge` walks
+    // its singly-linked list O(K * S) times. Removing and immediately restoring
+    // the neighbor pops the same NodeIndex off StableGraph's LIFO free-list,
+    // unlinking all cluster edges in O(deg) while keeping NodeIndex, free-list
+    // state, and surviving insertion_order intact.
+    let mut detached_hubs: crate::reference::fxhash::HashSet<NodeIndex> = Default::default();
+    for (idx, &(neighbor, _)) in neighbor_edges.iter().enumerate() {
+        if neighbor_edge_counts[idx] < 64 {
+            continue;
+        }
+        let surviving_count = graph
+            .edges(neighbor)
+            .filter(|e| !cluster_set.contains(&e.target()))
+            .count();
+        if surviving_count < 64 {
+            continue;
+        }
+        let surviving_ids: Vec<(petgraph::graph::EdgeIndex, NodeIndex)> = graph
+            .edges(neighbor)
+            .filter(|e| !cluster_set.contains(&e.target()))
+            .map(|e| (e.id(), e.target()))
+            .collect();
+        let mut surviving: Vec<(NodeIndex, GeneEdge)> = Vec::with_capacity(surviving_ids.len());
+        for (edge_id, other) in surviving_ids {
+            surviving.push((other, std::mem::take(&mut graph[edge_id])));
+        }
+        surviving.sort_unstable_by_key(|(_, w)| w.insertion_order);
+        let node_w = graph
+            .remove_node(neighbor)
+            .expect("Neighbor exists during merge");
+        let restored = graph.add_node(node_w);
+        debug_assert_eq!(restored, neighbor);
+        for (other, w) in surviving {
+            graph.add_edge(neighbor, other, w);
+        }
+        detached_hubs.insert(neighbor);
+    }
+
+    // Remove remaining cluster edges in descending insertion_order BEFORE adding
+    // new edges: StableGraph prepends new edges to each endpoint's linked list.
+    edges_to_remove.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    if detached_hubs.is_empty() {
+        for &(_, edge, _) in &edges_to_remove {
+            graph.remove_edge(edge);
+        }
+    } else {
+        for &(_, edge, neighbor) in &edges_to_remove {
+            if !detached_hubs.contains(&neighbor) {
+                graph.remove_edge(edge);
+            }
+        }
+    }
+
+    let actual_idx = graph.add_node(merged);
+
+    // Add edges to neighbors
+    for (neighbor, edge_data) in neighbor_edges {
+        if graph.node_weight(neighbor).is_some() {
+            add_ordered_edge(graph, actual_idx, neighbor, edge_data);
+        }
+    }
+    // All incident edges are already removed, so remove_node is O(1) and preserves
+    // the exact NodeIndex free-list order of stock Rustaroo.
+    for &node_idx in cluster {
+        graph.remove_node(node_idx);
+    }
+
+    actual_idx
+}
+
 pub(crate) fn merge_node_in_creation_order(
     graph: &mut Graph<GeneNode, GeneEdge>,
     cluster: &[NodeIndex],
@@ -184,85 +447,7 @@ pub fn merge_node_cluster(
             .unwrap_or(0);
     }
 
-    // Collect edges to neighbors (not within cluster) and track all incident edges
-    // so we can unlink them in reverse insertion order (O(1) head pops on StableGraph's
-    // adjacency lists instead of O(deg^2) tail scans during remove_node).
-    let mut neighbor_positions: crate::reference::fxhash::HashMap<NodeIndex, usize> =
-        Default::default();
-    let mut neighbor_edges = Vec::<(NodeIndex, GeneEdge)>::new();
-    let mut edges_to_remove = Vec::<(u64, petgraph::graph::EdgeIndex)>::new();
-    let mut adjacency = Vec::new();
-
-    for &node_idx in &cluster {
-        ordered_edges(graph, node_idx, &mut adjacency);
-        for &(order, edge, neighbor) in &adjacency {
-            if cluster_set.contains(&neighbor) {
-                if node_idx <= neighbor {
-                    edges_to_remove.push((order, edge));
-                }
-                continue;
-            }
-            edges_to_remove.push((order, edge));
-            match neighbor_positions.entry(neighbor) {
-                // External edges are removed with the cluster: move them.
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(neighbor_edges.len());
-                    neighbor_edges.push((neighbor, std::mem::take(&mut graph[edge])));
-                }
-                std::collections::hash_map::Entry::Occupied(slot) => {
-                    let data = &mut neighbor_edges[*slot.get()].1;
-                    let src = &mut graph[edge].members;
-                    if src.len() > data.members.len() {
-                        std::mem::swap(&mut data.members, src);
-                    }
-                    if src.len() == 1 {
-                        if let Some(m) = src.pop_first() {
-                            data.members.insert(m);
-                        }
-                    } else {
-                        data.members.append(src);
-                    }
-                    data.size = data.members.len();
-                }
-            }
-        }
-    }
-
-    // Remove all cluster edges in descending insertion_order BEFORE adding new edges:
-    // StableGraph prepends new edges to each endpoint's linked list, so newest-first
-    // removal pops from the head of high-degree neighbors' lists in O(1) per edge.
-    edges_to_remove.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    for &(_, edge) in &edges_to_remove {
-        graph.remove_edge(edge);
-    }
-
-    let actual_idx = graph.add_node(merged);
-
-    // Add edges to neighbors
-    for (neighbor, edge_data) in neighbor_edges {
-        if graph.node_weight(neighbor).is_some() {
-            add_ordered_edge(graph, actual_idx, neighbor, edge_data);
-        }
-    }
-    // All incident edges are already removed, so remove_node is O(1) and preserves
-    // the exact NodeIndex free-list order of stock Rustaroo.
-    for &node_idx in &cluster {
-        graph.remove_node(node_idx);
-    }
-
-    fn append_unique(values: &mut Vec<String>, extra: Vec<String>) {
-        if !extra.is_empty() {
-            let mut seen: crate::reference::fxhash::HashSet<&String> = values.iter().collect();
-            let keep: Vec<_> = extra.iter().map(|value| seen.insert(value)).collect();
-            values.extend(
-                extra
-                    .into_iter()
-                    .zip(keep)
-                    .filter_map(|(value, unique)| unique.then_some(value)),
-            );
-        }
-    }
-
+    let actual_idx = contract_cluster_edges(graph, &cluster, &cluster_set, merged);
     Ok(actual_idx)
 }
 

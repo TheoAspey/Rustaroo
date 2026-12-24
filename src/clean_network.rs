@@ -2,8 +2,11 @@
 //!
 //! Port of core functions from rustaroo/clean_network.py
 
-use crate::family_index::{ClusterScratch, FamilyIndex, FamilyLinks};
-use crate::merge_nodes::{merge_node_in_creation_order, next_creation_order};
+use crate::family_index::{CloseCsr, ClusterScratch, FamilyIndex, FamilyLinks};
+use crate::merge_nodes::{
+    merge_node_in_creation_order, merge_paralog_cluster_in_creation_order, next_creation_order,
+    ParalogPayload,
+};
 use crate::network::Graph;
 use crate::network::{ordered_edges, GeneEdge, GeneNode};
 use crate::reference::fxhash;
@@ -14,7 +17,7 @@ use petgraph::visit::{EdgeRef, IntoEdgeReferences, NodeIndexable};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::mem::size_of;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 pub fn clean_misassembly_edges(graph: &mut Graph<GeneNode, GeneEdge>, threshold: usize) {
@@ -86,9 +89,8 @@ struct BfsScratch {
     queue: VecDeque<(NodeIndex, usize)>,
     edges: Vec<(NodeIndex, NodeIndex, usize)>,
     reached: Vec<NodeIndex>,
+    #[cfg(test)]
     owner: Vec<u32>,
-    aux_generation: Vec<u32>,
-    frontier: Vec<NodeIndex>,
     adjacency: Option<Vec<OnceLock<Box<[NodeIndex]>>>>,
     edge_order: Vec<(u64, EdgeIndex, NodeIndex)>,
 }
@@ -146,6 +148,34 @@ fn cached_neighbors<'a>(
         ordered_edges(graph, node, edge_order);
         edge_order.iter().map(|&(_, _, child)| child).collect()
     })
+}
+
+fn mod_bfs_nodes_shared(
+    graph: &Graph<GeneNode, GeneEdge>,
+    source: NodeIndex,
+    depth_limit: usize,
+    adjacency: &[OnceLock<Box<[NodeIndex]>>],
+    scratch: &mut BfsScratch,
+    out: &mut Vec<NodeIndex>,
+) {
+    let bound = graph.node_bound();
+    scratch.start_walk(bound);
+    out.clear();
+    scratch.visited_generation[source.index()] = scratch.generation;
+    scratch.queue.push_back((source, depth_limit));
+    while let Some((parent, depth_now)) = scratch.queue.pop_front() {
+        for &child in cached_neighbors(graph, parent, adjacency, &mut scratch.edge_order) {
+            let slot = &mut scratch.visited_generation[child.index()];
+            if *slot != scratch.generation {
+                *slot = scratch.generation;
+                out.push(child);
+                if depth_now > 1 {
+                    scratch.queue.push_back((child, depth_now - 1));
+                }
+            }
+        }
+    }
+    out.push(source);
 }
 
 fn mod_bfs_edges_with_scratch<'a>(
@@ -427,7 +457,7 @@ fn node_member_centroids<C: CentroidLookup>(
     node: NodeIndex,
     seqid_to_centroid: &C,
     index: &FamilyIndex,
-) -> Result<Box<[(usize, usize)]>> {
+) -> Result<(Box<[(usize, u32)]>, Box<[u32]>)> {
     let mut members = Vec::with_capacity(graph[node].seq_ids.len());
     for seq_id in &graph[node].seq_ids {
         let member = crate::network::genome_prefix(seq_id).parse::<usize>()?;
@@ -438,15 +468,52 @@ fn node_member_centroids<C: CentroidLookup>(
                 .get_centroid(seq_id)
                 .ok_or_else(|| anyhow::anyhow!("Missing centroid for sequence {}", seq_id))?
         };
-        let centroid_index = index
+        let centroid_index = *index
             .centroid_to_index
             .get(centroid)
             .ok_or_else(|| anyhow::anyhow!("Missing indexed centroid {}", centroid))?;
-        members.push((member, *centroid_index));
+        let centroid_u32 = u32::try_from(centroid_index)
+            .map_err(|_| anyhow::anyhow!("Centroid index exceeds u32::MAX"))?;
+        members.push((member, centroid_u32));
     }
     members.sort_unstable();
     members.dedup();
-    Ok(members.into_boxed_slice())
+    let mut distinct_centroids: Vec<u32> = members.iter().map(|&(_, c)| c).collect();
+    distinct_centroids.sort_unstable();
+    distinct_centroids.dedup();
+    Ok((members.into_boxed_slice(), distinct_centroids.into_boxed_slice()))
+}
+
+fn node_centroid_ids_of(
+    graph: &Graph<GeneNode, GeneEdge>,
+    node: NodeIndex,
+    index: &FamilyIndex,
+) -> Result<Box<[u32]>> {
+    let mut ids = Vec::with_capacity(graph[node].centroid.len());
+    for centroid in &graph[node].centroid {
+        let idx = *index
+            .centroid_to_index
+            .get(centroid)
+            .ok_or_else(|| anyhow::anyhow!("Missing indexed centroid {}", centroid))?;
+        let id = u32::try_from(idx)
+            .map_err(|_| anyhow::anyhow!("Centroid index exceeds u32::MAX"))?;
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids.into_boxed_slice())
+}
+
+#[inline]
+fn sorted_u32_disjoint(mut a: &[u32], mut b: &[u32]) -> bool {
+    while let (Some(&x), Some(&y)) = (a.first(), b.first()) {
+        match x.cmp(&y) {
+            std::cmp::Ordering::Less => a = &a[1..],
+            std::cmp::Ordering::Greater => b = &b[1..],
+            std::cmp::Ordering::Equal => return false,
+        }
+    }
+    true
 }
 
 // Store only occupied words: genome identifiers need not be dense.
@@ -467,6 +534,31 @@ impl MemberMask {
         Self(words)
     }
 
+    fn union_two(first: &Self, second: &Self) -> Self {
+        let (mut a, mut b) = (&first.0[..], &second.0[..]);
+        let mut out = Vec::with_capacity(a.len().max(b.len()));
+        while let (Some(&(i, x)), Some(&(j, y))) = (a.first(), b.first()) {
+            match i.cmp(&j) {
+                std::cmp::Ordering::Less => {
+                    out.push((i, x));
+                    a = &a[1..];
+                }
+                std::cmp::Ordering::Greater => {
+                    out.push((j, y));
+                    b = &b[1..];
+                }
+                std::cmp::Ordering::Equal => {
+                    out.push((i, x | y));
+                    a = &a[1..];
+                    b = &b[1..];
+                }
+            }
+        }
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        Self(out)
+    }
+
     fn is_disjoint(&self, other: &Self) -> bool {
         let (mut a, mut b) = (&self.0[..], &other.0[..]);
         while let (Some(&(i, x)), Some(&(j, y))) = (a.first(), b.first()) {
@@ -484,18 +576,67 @@ impl MemberMask {
         }
         true
     }
+
+    fn for_each_overlap(&self, other: &Self, mut f: impl FnMut(usize) -> bool) -> bool {
+        let (mut a, mut b) = (&self.0[..], &other.0[..]);
+        while let (Some(&(i, x)), Some(&(j, y))) = (a.first(), b.first()) {
+            match i.cmp(&j) {
+                std::cmp::Ordering::Less => a = &a[1..],
+                std::cmp::Ordering::Greater => b = &b[1..],
+                std::cmp::Ordering::Equal => {
+                    let mut common = x & y;
+                    while common != 0 {
+                        let bit = common.trailing_zeros() as usize;
+                        common &= common - 1;
+                        if !f(i * 64 + bit) {
+                            return false;
+                        }
+                    }
+                    a = &a[1..];
+                    b = &b[1..];
+                }
+            }
+        }
+        true
+    }
 }
 
+const DENSE_WORD_LIMIT: usize = 65_536;
+
 #[derive(Default)]
-struct MemberCounts(fxhash::HashMap<usize, (u64, u64)>);
+struct MemberCounts {
+    epoch: u32,
+    dense: Vec<(u32, u64, u64)>,
+    sparse: fxhash::HashMap<usize, (u64, u64)>,
+}
 
 impl MemberCounts {
     fn count(&mut self, masks: &[MemberMask], cluster: &[NodeIndex]) -> (usize, usize) {
-        self.0.clear();
-        let (mut total, mut repeated) = (0, 0);
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.dense.fill((0, 0, 0));
+            self.epoch = 1;
+        }
+        if !self.sparse.is_empty() {
+            self.sparse.clear();
+        }
+        let epoch = self.epoch;
+        let (mut total, mut repeated) = (0usize, 0usize);
         for node in cluster {
             for &(word, bits) in &masks[node.index()].0 {
-                let (seen, multiple) = self.0.entry(word).or_default();
+                let (seen, multiple) = if word < DENSE_WORD_LIMIT {
+                    if word >= self.dense.len() {
+                        self.dense.resize(word + 1, (0, 0, 0));
+                    }
+                    let slot = &mut self.dense[word];
+                    if slot.0 != epoch {
+                        *slot = (epoch, 0, 0);
+                    }
+                    (&mut slot.1, &mut slot.2)
+                } else {
+                    let slot = self.sparse.entry(word).or_default();
+                    (&mut slot.0, &mut slot.1)
+                };
                 total += (bits & !*seen).count_ones() as usize;
                 let overlap = bits & *seen;
                 repeated += (overlap & !*multiple).count_ones() as usize;
@@ -507,10 +648,75 @@ impl MemberCounts {
     }
 }
 
+/// Per-node 2-bit bit-sliced incident edge multiplicity across genomes.
+/// If any genome appears on > 3 incident edges of `node`, `has_gt3` is true
+/// and `words` is empty; since `deg(second, m) >= shared(first, second, m)`,
+/// any node with `has_gt3` immediately fails `split_gene_merge_allowed`.
+#[derive(Default, Clone)]
+struct EdgeDegreeMask {
+    has_gt3: bool,
+    words: Box<[(usize, u64, u64)]>,
+}
+
+impl EdgeDegreeMask {
+    fn from_graph(graph: &Graph<GeneNode, GeneEdge>, node: NodeIndex) -> Self {
+        let mut words: fxhash::HashMap<usize, (u64, u64)> = Default::default();
+        for edge in graph.edges(node) {
+            let mut last_word = usize::MAX;
+            let mut word_bits = 0u64;
+            for &member in &edge.weight().members {
+                let word = member / 64;
+                let bit = 1u64 << (member % 64);
+                if word != last_word {
+                    if last_word != usize::MAX {
+                        let (b0, b1) = words.entry(last_word).or_default();
+                        if (*b0 & *b1 & word_bits) != 0 {
+                            return Self {
+                                has_gt3: true,
+                                words: Box::new([]),
+                            };
+                        }
+                        let carry = *b0 & word_bits;
+                        *b0 ^= word_bits;
+                        *b1 ^= carry;
+                    }
+                    last_word = word;
+                    word_bits = bit;
+                } else {
+                    word_bits |= bit;
+                }
+            }
+            if last_word != usize::MAX {
+                let (b0, b1) = words.entry(last_word).or_default();
+                if (*b0 & *b1 & word_bits) != 0 {
+                    return Self {
+                        has_gt3: true,
+                        words: Box::new([]),
+                    };
+                }
+                let carry = *b0 & word_bits;
+                *b0 ^= word_bits;
+                *b1 ^= carry;
+            }
+        }
+        let mut sorted: Vec<(usize, u64, u64)> =
+            words.into_iter().map(|(w, (b0, b1))| (w, b0, b1)).collect();
+        sorted.sort_unstable_by_key(|&(w, _, _)| w);
+        Self {
+            has_gt3: false,
+            words: sorted.into_boxed_slice(),
+        }
+    }
+}
+
 struct FamilyState {
     links: FamilyLinks,
+    close_csr: CloseCsr,
     masks: Vec<MemberMask>,
-    node_members: Vec<Box<[(usize, usize)]>>,
+    node_members: Vec<Box<[(usize, u32)]>>,
+    member_centroid_ids: Vec<Box<[u32]>>,
+    node_centroid_ids: Vec<Box<[u32]>>,
+    edge_degrees: Vec<EdgeDegreeMask>,
     bfs: BfsScratch,
     splits: SplitChecks,
     next_order: usize,
@@ -518,12 +724,18 @@ struct FamilyState {
     merge_time: Duration,
 }
 
+enum ResolvedCluster {
+    NoMerge,
+    SingleMerge(Vec<NodeIndex>),
+    MultiMerge,
+}
+
 #[derive(Default)]
 struct Neighborhood {
     order: usize,
     nodes: Vec<NodeIndex>,
     clusters: Vec<Vec<NodeIndex>>,
-    resolved_merges: Vec<Vec<NodeIndex>>,
+    resolved: Vec<ResolvedCluster>,
     resolved_valid: bool,
 }
 
@@ -571,6 +783,84 @@ impl Neighborhood {
     }
 }
 
+struct FamilyWorkerScratch {
+    bfs: BfsScratch,
+    cluster: ClusterScratch,
+    conflicts: ConflictScratch,
+    split_cache: fxhash::HashMap<(NodeIndex, NodeIndex), (usize, bool)>,
+    tmp_merges: Vec<Vec<NodeIndex>>,
+}
+
+impl Default for FamilyWorkerScratch {
+    fn default() -> Self {
+        Self {
+            bfs: BfsScratch::default(),
+            cluster: ClusterScratch::default(),
+            conflicts: ConflictScratch::default(),
+            split_cache: fxhash::HashMap::default(),
+            tmp_merges: Vec::new(),
+        }
+    }
+}
+
+fn precompute_single_center(
+    graph: &Graph<GeneNode, GeneEdge>,
+    state: &FamilyState,
+    job: &mut Neighborhood,
+    components: &mut ClusterScratch,
+    workers: &mut [FamilyWorkerScratch],
+    outlier_support: f64,
+) {
+    job.clusters = state.links.clusters_parallel(&job.nodes, components);
+    job.resolved.clear();
+    if job.clusters.len() >= 2 && workers.len() > 1 {
+        let cluster_count = job.clusters.len();
+        let mut order_idx: Vec<usize> = (0..cluster_count).collect();
+        order_idx.sort_unstable_by_key(|&i| std::cmp::Reverse(job.clusters[i].len()));
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let clusters_ref = &job.clusters;
+        let finished: Vec<Vec<(usize, ResolvedCluster)>> = workers
+            .par_iter_mut()
+            .map(|w| {
+                let mut done = Vec::new();
+                loop {
+                    let slot = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if slot >= order_idx.len() {
+                        break;
+                    }
+                    let idx = order_idx[slot];
+                    w.tmp_merges.clear();
+                    resolve_readonly(
+                        graph,
+                        state,
+                        clusters_ref[idx].clone(),
+                        outlier_support,
+                        &mut w.conflicts,
+                        &mut w.split_cache,
+                        &mut w.tmp_merges,
+                    );
+                    let res = match w.tmp_merges.len() {
+                        0 => ResolvedCluster::NoMerge,
+                        1 => ResolvedCluster::SingleMerge(w.tmp_merges.pop().unwrap()),
+                        _ => ResolvedCluster::MultiMerge,
+                    };
+                    done.push((idx, res));
+                }
+                done
+            })
+            .collect();
+        let mut ordered: Vec<Option<ResolvedCluster>> = (0..cluster_count).map(|_| None).collect();
+        for (idx, res) in finished.into_iter().flatten() {
+            ordered[idx] = Some(res);
+        }
+        job.resolved
+            .extend(ordered.into_iter().map(|r| r.expect("Every cluster resolved")));
+        job.resolved_valid = true;
+    } else {
+        job.resolved_valid = false;
+    }
+}
+
 pub fn collapse_families_indexed<C: CentroidLookup>(
     graph: &mut Graph<GeneNode, GeneEdge>,
     seqid_to_centroid: &C,
@@ -580,22 +870,36 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
     dna: bool,
     outlier_support: f64,
 ) -> Result<()> {
-    let mut node_members = vec![Box::<[(usize, usize)]>::default(); graph.node_bound()];
+    let close_csr = CloseCsr::from_index(index)?;
+    let bound = graph.node_bound();
+    let mut node_members = vec![Box::<[(usize, u32)]>::default(); bound];
+    let mut member_centroid_ids = vec![Box::<[u32]>::default(); bound];
+    let mut node_centroid_ids = vec![Box::<[u32]>::default(); bound];
+    let mut edge_degrees = vec![EdgeDegreeMask::default(); bound];
     let mut masks = Vec::new();
-    masks.resize_with(graph.node_bound(), MemberMask::default);
+    masks.resize_with(bound, MemberMask::default);
     {
         let graph = &*graph;
         let error = node_members
             .par_iter_mut()
+            .zip(&mut member_centroid_ids)
+            .zip(&mut node_centroid_ids)
+            .zip(&mut edge_degrees)
             .zip(&mut masks)
             .enumerate()
-            .find_map_first(|(i, (slot, mask))| {
+            .find_map_first(|(i, ((((slot, m_cids), n_cids), deg), mask))| {
                 let node = NodeIndex::new(i);
                 let weight = graph.node_weight(node)?;
                 *mask = MemberMask::new(&weight.members);
+                *deg = EdgeDegreeMask::from_graph(graph, node);
+                match node_centroid_ids_of(graph, node, index) {
+                    Ok(ids) => *n_cids = ids,
+                    Err(error) => return Some(error),
+                }
                 match node_member_centroids(graph, node, seqid_to_centroid, index) {
-                    Ok(members) => {
+                    Ok((members, distinct)) => {
                         *slot = members;
+                        *m_cids = distinct;
                         None
                     }
                     Err(error) => Some(error),
@@ -607,33 +911,31 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
     }
     let mut state = FamilyState {
         links: FamilyLinks::new(graph, index)?,
+        close_csr,
         masks,
         node_members,
+        member_centroid_ids,
+        node_centroid_ids,
+        edge_degrees,
         bfs: BfsScratch::with_adjacency_cache(),
-        splits: SplitChecks::new(graph.node_bound()),
+        splits: SplitChecks::new(bound),
         next_order: next_creation_order(graph),
         multi_centroid: !dna,
         merge_time: Duration::ZERO,
     };
     let mut components = ClusterScratch::default();
-    // Each worker has a centroid-to-position table, not a copy of the graph.
-    let table_bytes = index.close.len().max(1) * size_of::<usize>();
-    let width = rayon::current_num_threads().min(1 + (256 * 1024 * 1024) / table_bytes);
-    struct WorkerScratch {
-        cluster: ClusterScratch,
-        conflicts: ConflictScratch,
-        edge_counts: EdgeMemberCounts,
-        split_cache: fxhash::HashMap<(NodeIndex, NodeIndex), (usize, bool)>,
-    }
+    // Each worker has a u32 centroid-to-position table, not a copy of the graph.
+    let table_bytes = state.links.key_count().max(1) * size_of::<u32>();
+    let worker_budget = job_memory_limit()
+        .map(|total| (total / 32) as usize)
+        .unwrap_or(256 * 1024 * 1024)
+        .max(256 * 1024 * 1024);
+    let width = rayon::current_num_threads().min(1 + worker_budget / table_bytes);
     let mut workers: Vec<_> = (0..width)
-        .map(|_| WorkerScratch {
-            cluster: ClusterScratch::default(),
-            conflicts: ConflictScratch::default(),
-            edge_counts: EdgeMemberCounts::default(),
-            split_cache: fxhash::HashMap::default(),
-        })
+        .map(|_| FamilyWorkerScratch::default())
         .collect();
     let mut batch = Vec::<Neighborhood>::new();
+    let mut wave_centers = Vec::<(usize, NodeIndex)>::new();
     let mut conflicts = ConflictScratch::default();
     let mut compacted_at = state.next_order;
 
@@ -643,6 +945,7 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
             state.links.compact();
             compacted_at = state.next_order;
         }
+        let mut last_compact_nodes = graph.node_count();
         if !quiet {
             println!("Processing depth: {}", depth);
         }
@@ -655,6 +958,13 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
         let mut iteration_num = 1;
 
         while !search_space.is_empty() {
+            if compacted_at != state.next_order
+                && graph.node_count().saturating_mul(5) <= last_compact_nodes.saturating_mul(4)
+            {
+                state.links.compact();
+                compacted_at = state.next_order;
+                last_compact_nodes = graph.node_count();
+            }
             if !quiet {
                 println!("Iteration: {}", iteration_num);
             }
@@ -671,36 +981,121 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
             // Only new merges enter the next round, already in creation order.
             // A recycled graph slot cannot stand in for its previous occupant.
             let mut pending = std::mem::take(&mut search_space).into_iter();
-            let limit = if depth >= 2 && width > 1 {
-                8 * width
+            let limit = if width > 1 {
+                if depth == 1 {
+                    64 * width
+                } else {
+                    8 * width
+                }
             } else {
                 1
             };
+            let volume_cap = 65_536usize.max(4096 * width);
             while pending.len() != 0 {
                 let revision = state.next_order;
                 let mut count = 0;
                 let mut volume = 0;
                 let started = Instant::now();
-                for (order, node) in pending.by_ref() {
-                    if !is_center(graph, order, node) {
-                        continue;
+                if width > 1 && limit > 1 {
+                    state.bfs.ensure_adjacency(graph.node_bound());
+                    let wave_size = width.max(1);
+                    while count < limit && volume < volume_cap {
+                        wave_centers.clear();
+                        let take_max = (limit - count).min(wave_size);
+                        for (order, node) in pending.by_ref() {
+                            if !is_center(graph, order, node) {
+                                continue;
+                            }
+                            wave_centers.push((order, node));
+                            if wave_centers.len() == take_max {
+                                break;
+                            }
+                        }
+                        if wave_centers.is_empty() {
+                            break;
+                        }
+                        let start_idx = count;
+                        let new_count = count + wave_centers.len();
+                        if batch.len() < new_count {
+                            batch.resize_with(new_count, Neighborhood::default);
+                        }
+                        let adjacency = state
+                            .bfs
+                            .adjacency
+                            .as_deref()
+                            .expect("BFS adjacency cache");
+                        if wave_centers.len() == 1 {
+                            let (order, node) = wave_centers[0];
+                            batch[start_idx].order = order;
+                            mod_bfs_nodes_shared(
+                                graph,
+                                node,
+                                depth,
+                                adjacency,
+                                &mut workers[0].bfs,
+                                &mut batch[start_idx].nodes,
+                            );
+                            volume += batch[start_idx].nodes.len();
+                        } else {
+                            let graph_ref = &*graph;
+                            let wave_slice = &mut batch[start_idx..new_count];
+                            for (slot, &(order, _)) in wave_slice.iter_mut().zip(&wave_centers) {
+                                slot.order = order;
+                            }
+                            let next_slot = std::sync::atomic::AtomicUsize::new(0);
+                            struct SyncPtr(*mut Neighborhood);
+                            unsafe impl Sync for SyncPtr {}
+                            let base = SyncPtr(wave_slice.as_mut_ptr());
+                            let base_ref = &base;
+                            let centers_ref = &wave_centers;
+                            workers.par_iter_mut().for_each(|w| {
+                                loop {
+                                    let idx = next_slot
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if idx >= centers_ref.len() {
+                                        break;
+                                    }
+                                    // SAFETY: each idx in 0..wave_centers.len() is claimed once.
+                                    let slot: &mut Neighborhood =
+                                        unsafe { &mut *base_ref.0.add(idx) };
+                                    mod_bfs_nodes_shared(
+                                        graph_ref,
+                                        centers_ref[idx].1,
+                                        depth,
+                                        adjacency,
+                                        &mut w.bfs,
+                                        &mut slot.nodes,
+                                    );
+                                }
+                            });
+                            for slot in &batch[start_idx..new_count] {
+                                volume += slot.nodes.len();
+                            }
+                        }
+                        count = new_count;
                     }
-                    if count == batch.len() {
-                        batch.push(Neighborhood::default());
-                    }
-                    batch[count].order = order;
-                    batch[count].collect(graph, node, depth, &mut state.bfs);
-                    volume += batch[count].nodes.len();
-                    count += 1;
-                    if count == limit || volume >= 65_536 {
-                        break;
+                } else {
+                    for (order, node) in pending.by_ref() {
+                        if !is_center(graph, order, node) {
+                            continue;
+                        }
+                        if count == batch.len() {
+                            batch.push(Neighborhood::default());
+                        }
+                        batch[count].order = order;
+                        batch[count].collect(graph, node, depth, &mut state.bfs);
+                        volume += batch[count].nodes.len();
+                        count += 1;
+                        if count == limit || volume >= volume_cap {
+                            break;
+                        }
                     }
                 }
                 bfs_time += started.elapsed();
 
                 let started = Instant::now();
                 let ready = &mut batch[..count];
-                if count > 1 && volume >= 2048 {
+                if count > 1 && width > 1 && volume >= 1024 {
                     let graph_ref = &*graph;
                     let state_ref = &state;
                     let mut order_idx: Vec<usize> = (0..count).collect();
@@ -720,81 +1115,103 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
                             // SAFETY: each idx in 0..count is claimed by at most one worker.
                             let job: &mut Neighborhood = unsafe { &mut *base_ref.0.add(idx) };
                             job.clusters = state_ref.links.clusters(&job.nodes, &mut w.cluster);
-                            job.resolved_merges.clear();
+                            job.resolved.clear();
+                            job.resolved.reserve(job.clusters.len());
                             for cluster in &job.clusters {
+                                w.tmp_merges.clear();
                                 resolve_readonly(
                                     graph_ref,
-                                    index,
                                     state_ref,
                                     cluster.clone(),
                                     outlier_support,
                                     &mut w.conflicts,
-                                    &mut w.edge_counts,
                                     &mut w.split_cache,
-                                    &mut job.resolved_merges,
+                                    &mut w.tmp_merges,
                                 );
+                                let res = match w.tmp_merges.len() {
+                                    0 => ResolvedCluster::NoMerge,
+                                    1 => ResolvedCluster::SingleMerge(w.tmp_merges.pop().unwrap()),
+                                    _ => ResolvedCluster::MultiMerge,
+                                };
+                                job.resolved.push(res);
                             }
                             job.resolved_valid = true;
                         }
                     });
+                } else if count == 1 && width > 1 && ready[0].nodes.len() >= 2048 {
+                    precompute_single_center(
+                        graph,
+                        &state,
+                        &mut ready[0],
+                        &mut components,
+                        &mut workers,
+                        outlier_support,
+                    );
                 } else {
                     for job in ready.iter_mut() {
                         job.clusters = state.links.clusters(&job.nodes, &mut components);
-                        job.resolved_merges.clear();
+                        job.resolved.clear();
                         job.resolved_valid = false;
                     }
                 }
                 cluster_time += started.elapsed();
 
                 for job in ready {
-                    let mut stale_bfs = false;
+                    let mut job_revision = revision;
                     if job.stale(graph, &state, revision) {
                         let node = *job.nodes.last().expect("Center is appended last");
                         if !is_center(graph, job.order, node) {
                             continue;
                         }
                         recomputed += 1;
-                        stale_bfs = true;
+                        job_revision = state.next_order;
                         let started = Instant::now();
                         job.collect(graph, node, depth, &mut state.bfs);
                         bfs_time += started.elapsed();
                         let started = Instant::now();
-                        job.clusters = state.links.clusters(&job.nodes, &mut components);
+                        if width > 1 && job.nodes.len() >= 2048 {
+                            precompute_single_center(
+                                graph,
+                                &state,
+                                job,
+                                &mut components,
+                                &mut workers,
+                                outlier_support,
+                            );
+                        } else {
+                            job.clusters = state.links.clusters(&job.nodes, &mut components);
+                            job.resolved.clear();
+                            job.resolved_valid = false;
+                        }
                         cluster_time += started.elapsed();
                     }
                     centers_examined += 1;
                     neighborhood_nodes += job.nodes.len();
                     let started = Instant::now();
-                    let can_use_precomputed = !stale_bfs
-                        && job.resolved_valid
-                        && (state.next_order == revision
-                            || job.clusters.iter().all(|c| {
-                                c.iter()
-                                    .all(|&n| state.splits.changed[n.index()] <= revision)
-                            }));
-                    if can_use_precomputed {
-                        if !job.resolved_merges.is_empty() {
-                            // If a batch has multiple clusters within one center,
-                            // committing an earlier merge can alter nodes in a later
-                            // cluster; only fast-commit when clusters are disjoint
-                            // from any earlier merge in this center (or single merge).
-                            if job.resolved_merges.len() == 1 {
-                                let component = job.resolved_merges.pop().unwrap();
-                                state.merge(graph, &component, &mut search_space)?;
-                            } else {
-                                for cluster in job.clusters.drain(..) {
+                    if job.resolved_valid {
+                        for (cluster, res) in job.clusters.drain(..).zip(job.resolved.drain(..)) {
+                            let untouched = state.next_order == job_revision
+                                || cluster
+                                    .iter()
+                                    .all(|&n| state.splits.changed[n.index()] <= job_revision);
+                            match (untouched, res) {
+                                (true, ResolvedCluster::NoMerge) => {}
+                                (true, ResolvedCluster::SingleMerge(component)) => {
+                                    state.merge(graph, index, &component, &mut search_space)?;
+                                }
+                                _ => {
                                     state.resolve(
                                         graph,
                                         index,
                                         cluster,
                                         outlier_support,
+                                        width > 1,
                                         &mut conflicts,
                                         &mut search_space,
                                     )?;
                                 }
                             }
                         }
-                        job.clusters.clear();
                     } else {
                         for cluster in job.clusters.drain(..) {
                             state.resolve(
@@ -802,6 +1219,7 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
                                 index,
                                 cluster,
                                 outlier_support,
+                                width > 1,
                                 &mut conflicts,
                                 &mut search_space,
                             )?;
@@ -809,7 +1227,7 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
                     }
                     resolve_time += started.elapsed();
                 }
-                if volume >= 65_536 {
+                if volume >= volume_cap {
                     batch.clear();
                 }
             }
@@ -848,12 +1266,10 @@ struct ConflictScratch {
 
 fn resolve_readonly(
     graph: &Graph<GeneNode, GeneEdge>,
-    index: &FamilyIndex,
     state: &FamilyState,
     mut cluster: Vec<NodeIndex>,
     outlier_support: f64,
     scratch: &mut ConflictScratch,
-    edge_counts: &mut EdgeMemberCounts,
     split_cache: &mut fxhash::HashMap<(NodeIndex, NodeIndex), (usize, bool)>,
     out_merges: &mut Vec<Vec<NodeIndex>>,
 ) {
@@ -882,26 +1298,12 @@ fn resolve_readonly(
                             if stamp == rev {
                                 val
                             } else {
-                                let val = split_gene_merge_allowed(
-                                    graph,
-                                    index,
-                                    &state.node_members,
-                                    first,
-                                    second,
-                                    edge_counts,
-                                );
+                                let val = split_gene_merge_allowed_fast(graph, state, first, second);
                                 split_cache.insert(pair, (rev, val));
                                 val
                             }
                         } else {
-                            let val = split_gene_merge_allowed(
-                                graph,
-                                index,
-                                &state.node_members,
-                                first,
-                                second,
-                                edge_counts,
-                            );
+                            let val = split_gene_merge_allowed_fast(graph, state, first, second);
                             if split_cache.len() >= 131_072 {
                                 split_cache.clear();
                             }
@@ -912,26 +1314,12 @@ fn resolve_readonly(
                         if stamp == rev {
                             val
                         } else {
-                            let val = split_gene_merge_allowed(
-                                graph,
-                                index,
-                                &state.node_members,
-                                first,
-                                second,
-                                edge_counts,
-                            );
+                            let val = split_gene_merge_allowed_fast(graph, state, first, second);
                             split_cache.insert(pair, (rev, val));
                             val
                         }
                     } else {
-                        let val = split_gene_merge_allowed(
-                            graph,
-                            index,
-                            &state.node_members,
-                            first,
-                            second,
-                            edge_counts,
-                        );
+                        let val = split_gene_merge_allowed_fast(graph, state, first, second);
                         if split_cache.len() >= 131_072 {
                             split_cache.clear();
                         }
@@ -953,32 +1341,80 @@ fn resolve_readonly(
 }
 
 impl FamilyState {
+    fn split_allowed(
+        &mut self,
+        graph: &Graph<GeneNode, GeneEdge>,
+        first: NodeIndex,
+        second: NodeIndex,
+    ) -> bool {
+        let revision = self.splits.changed[first.index()].max(self.splits.changed[second.index()]);
+        let pair = (first, second);
+        if let Some(&(stamp, allowed)) = self.splits.results.get(&pair) {
+            if stamp == revision {
+                return allowed;
+            }
+        }
+        let allowed = split_gene_merge_allowed_fast(graph, self, first, second);
+        if self.splits.results.len() >= 262_144 {
+            self.splits.results.clear();
+        }
+        self.splits.results.insert(pair, (revision, allowed));
+        allowed
+    }
+
     fn resolve(
         &mut self,
         graph: &mut Graph<GeneNode, GeneEdge>,
         index: &FamilyIndex,
         mut cluster: Vec<NodeIndex>,
         outlier_support: f64,
+        parallel_splits: bool,
         scratch: &mut ConflictScratch,
         search_space: &mut Vec<(usize, NodeIndex)>,
     ) -> Result<()> {
         let (singletons, total) = scratch.counts.count(&self.masks, &cluster);
         if singletons == total {
-            return self.merge(graph, &cluster, search_space);
+            return self.merge(graph, index, &cluster, search_space);
         }
         cluster.sort_by_key(|&node| std::cmp::Reverse(graph[node].size));
         let allow_splits = singletons as f64 / total as f64 >= outlier_support;
         let subset = &mut scratch.subset;
         while cluster.len() > 1 {
             let first = cluster[0];
+            if allow_splits && parallel_splits && cluster.len() >= 256 {
+                let state_ref = &*self;
+                let graph_ref = &*graph;
+                let computed: Vec<(NodeIndex, usize, bool)> = cluster[1..]
+                    .par_iter()
+                    .filter_map(|&second| {
+                        if state_ref.masks[first.index()]
+                            .is_disjoint(&state_ref.masks[second.index()])
+                        {
+                            return None;
+                        }
+                        let rev = state_ref.splits.changed[first.index()]
+                            .max(state_ref.splits.changed[second.index()]);
+                        if let Some(&(stamp, _)) = state_ref.splits.results.get(&(first, second)) {
+                            if stamp == rev {
+                                return None;
+                            }
+                        }
+                        let val = split_gene_merge_allowed_fast(graph_ref, state_ref, first, second);
+                        Some((second, rev, val))
+                    })
+                    .collect();
+                if self.splits.results.len() + computed.len() >= 262_144 {
+                    self.splits.results.clear();
+                }
+                for (second, rev, val) in computed {
+                    self.splits.results.insert((first, second), (rev, val));
+                }
+            }
             subset.clear();
             cluster.retain(|&second| {
                 let selected = first == second
                     || self.masks[first.index()].is_disjoint(&self.masks[second.index()])
-                    || (allow_splits
-                        && self
-                            .splits
-                            .allowed(graph, index, &self.node_members, first, second));
+                    || (allow_splits && self.split_allowed(graph, first, second));
                 if selected {
                     subset.push(second);
                 }
@@ -986,7 +1422,7 @@ impl FamilyState {
             });
             if subset.len() > 1 {
                 for component in self.links.clusters(subset, &mut scratch.components) {
-                    self.merge(graph, &component, search_space)?;
+                    self.merge(graph, index, &component, search_space)?;
                 }
             }
         }
@@ -996,6 +1432,7 @@ impl FamilyState {
     fn merge(
         &mut self,
         graph: &mut Graph<GeneNode, GeneEdge>,
+        index: &FamilyIndex,
         cluster: &[NodeIndex],
         search_space: &mut Vec<(usize, NodeIndex)>,
     ) -> Result<()> {
@@ -1005,9 +1442,26 @@ impl FamilyState {
             .map(|n| self.node_members[n.index()].len())
             .sum();
         let mut members = Vec::with_capacity(capacity);
-        for node in cluster {
+        let mut member_cids = Vec::new();
+        let mut node_cids = Vec::new();
+        let merged_mask_two = if cluster.len() == 2 {
+            Some(MemberMask::union_two(
+                &self.masks[cluster[0].index()],
+                &self.masks[cluster[1].index()],
+            ))
+        } else {
+            None
+        };
+        for &node in cluster {
             members.extend_from_slice(&std::mem::take(&mut self.node_members[node.index()]));
+            member_cids.extend_from_slice(&std::mem::take(&mut self.member_centroid_ids[node.index()]));
+            if self.multi_centroid {
+                node_cids.extend_from_slice(&std::mem::take(&mut self.node_centroid_ids[node.index()]));
+            } else {
+                self.node_centroid_ids[node.index()] = Box::default();
+            }
             self.masks[node.index()] = MemberMask::default();
+            self.edge_degrees[node.index()] = EdgeDegreeMask::default();
         }
         let merged = merge_node_in_creation_order(
             graph,
@@ -1017,14 +1471,41 @@ impl FamilyState {
         )?;
         members.sort_unstable();
         members.dedup();
+        member_cids.sort_unstable();
+        member_cids.dedup();
+        let merged_node_cids = if self.multi_centroid {
+            node_cids.sort_unstable();
+            node_cids.dedup();
+            node_cids.into_boxed_slice()
+        } else {
+            node_centroid_ids_of(graph, merged, index)?
+        };
         if merged.index() >= self.node_members.len() {
-            self.node_members
-                .resize_with(merged.index() + 1, Default::default);
-            self.masks
-                .resize_with(merged.index() + 1, MemberMask::default);
+            let new_len = merged.index() + 1;
+            self.node_members.resize_with(new_len, Default::default);
+            self.member_centroid_ids
+                .resize_with(new_len, Default::default);
+            self.node_centroid_ids
+                .resize_with(new_len, Default::default);
+            self.masks.resize_with(new_len, MemberMask::default);
+            self.edge_degrees
+                .resize_with(new_len, EdgeDegreeMask::default);
         }
         self.node_members[merged.index()] = members.into_boxed_slice();
-        self.masks[merged.index()] = MemberMask::new(&graph[merged].members);
+        self.member_centroid_ids[merged.index()] = member_cids.into_boxed_slice();
+        self.node_centroid_ids[merged.index()] = merged_node_cids;
+        self.masks[merged.index()] =
+            merged_mask_two.unwrap_or_else(|| MemberMask::new(&graph[merged].members));
+        // Only `merged` and its immediate neighbors had their incident edges changed.
+        self.edge_degrees[merged.index()] = EdgeDegreeMask::from_graph(graph, merged);
+        let mut updated_neighbors: Vec<NodeIndex> = graph.neighbors(merged).collect();
+        updated_neighbors.sort_unstable();
+        updated_neighbors.dedup();
+        for nb in updated_neighbors {
+            if nb != merged {
+                self.edge_degrees[nb.index()] = EdgeDegreeMask::from_graph(graph, nb);
+            }
+        }
         self.links.merge(cluster, merged);
         self.bfs.invalidate_merge(graph, merged);
         for node in cluster {
@@ -1037,16 +1518,123 @@ impl FamilyState {
     }
 }
 
+fn split_gene_merge_allowed_fast(
+    graph: &Graph<GeneNode, GeneEdge>,
+    state: &FamilyState,
+    first: NodeIndex,
+    second: NodeIndex,
+) -> bool {
+    if !sorted_u32_disjoint(
+        &state.node_centroid_ids[first.index()],
+        &state.node_centroid_ids[second.index()],
+    ) {
+        return false;
+    }
+    let deg_a = &state.edge_degrees[first.index()];
+    let deg_b = &state.edge_degrees[second.index()];
+    if deg_a.has_gt3 || deg_b.has_gt3 {
+        return false;
+    }
+    let mut shared_edges: Option<Vec<&BTreeSet<usize>>> = None;
+    let (mut wa, mut wb) = (&deg_a.words[..], &deg_b.words[..]);
+    while let (Some(&(ia, a0, a1)), Some(&(ib, b0, b1))) = (wa.first(), wb.first()) {
+        match ia.cmp(&ib) {
+            std::cmp::Ordering::Less => wa = &wa[1..],
+            std::cmp::Ordering::Greater => wb = &wb[1..],
+            std::cmp::Ordering::Equal => {
+                // Bit lane overflows (a + b >= 4) iff (a1 & b1) | ((a1 | b1) & a0 & b0).
+                let overflow = (a1 & b1) | ((a1 | b1) & a0 & b0);
+                if overflow != 0 {
+                    let shared = shared_edges.get_or_insert_with(|| {
+                        graph
+                            .edges(first)
+                            .filter(|e| e.target() == second)
+                            .map(|e| &e.weight().members)
+                            .collect()
+                    });
+                    if shared.is_empty() {
+                        return false;
+                    }
+                    let mut rem = overflow;
+                    while rem != 0 {
+                        let bit = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        let count_ab = (((a1 >> bit) & 1) * 2 + ((a0 >> bit) & 1))
+                            + (((b1 >> bit) & 1) * 2 + ((b0 >> bit) & 1));
+                        if count_ab as usize > 3 + shared.len() {
+                            return false;
+                        }
+                        let member = ia * 64 + bit;
+                        let s = shared.iter().filter(|m| m.contains(&member)).count();
+                        if (count_ab as usize) - s > 3 {
+                            return false;
+                        }
+                    }
+                }
+                wa = &wa[1..];
+                wb = &wb[1..];
+            }
+        }
+    }
+
+    let ca = &state.member_centroid_ids[first.index()];
+    let cb = &state.member_centroid_ids[second.index()];
+    if !ca.is_empty() && !cb.is_empty() && ca.len().saturating_mul(cb.len()) <= 64 {
+        let mut any_close = false;
+        let mut all_close = true;
+        for &c1 in ca.iter() {
+            for &c2 in cb.iter() {
+                if state.close_csr.contains(c1 as usize, c2) {
+                    any_close = true;
+                } else {
+                    all_close = false;
+                }
+            }
+        }
+        if !any_close {
+            return true;
+        }
+        if all_close {
+            return state.masks[first.index()].is_disjoint(&state.masks[second.index()]);
+        }
+    }
+
+    let pairs_a = &state.node_members[first.index()][..];
+    let pairs_b = &state.node_members[second.index()][..];
+    let mut cur_a = 0usize;
+    let mut cur_b = 0usize;
+    state.masks[first.index()].for_each_overlap(&state.masks[second.index()], |member| {
+        cur_a += pairs_a[cur_a..].partition_point(|&(m, _)| m < member);
+        let end_a = cur_a + pairs_a[cur_a..].partition_point(|&(m, _)| m == member);
+        assert!(cur_a != end_a, "Graph member missing from node sequence IDs");
+        cur_b += pairs_b[cur_b..].partition_point(|&(m, _)| m < member);
+        let end_b = cur_b + pairs_b[cur_b..].partition_point(|&(m, _)| m == member);
+        assert!(cur_b != end_b, "Graph member missing from node sequence IDs");
+        for &(_, c1) in &pairs_a[cur_a..end_a] {
+            for &(_, c2) in &pairs_b[cur_b..end_b] {
+                if state.close_csr.contains(c1 as usize, c2) {
+                    return false;
+                }
+            }
+        }
+        cur_a = end_a;
+        cur_b = end_b;
+        true
+    })
+}
+
 fn logical_node_key(graph: &Graph<GeneNode, GeneEdge>, node: NodeIndex) -> (usize, NodeIndex) {
     (graph[node].creation_order, node)
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct EdgeMemberCounts {
     epoch: u32,
     entries: Vec<(u32, u8)>,
 }
 
+#[cfg(test)]
 impl EdgeMemberCounts {
     #[inline]
     fn reset(&mut self) {
@@ -1076,6 +1664,7 @@ impl EdgeMemberCounts {
 struct SplitChecks {
     changed: Vec<usize>,
     results: fxhash::HashMap<(NodeIndex, NodeIndex), (usize, bool)>,
+    #[cfg(test)]
     edge_counts: EdgeMemberCounts,
 }
 
@@ -1084,6 +1673,7 @@ impl SplitChecks {
         Self {
             changed: vec![0; bound],
             results: fxhash::HashMap::default(),
+            #[cfg(test)]
             edge_counts: EdgeMemberCounts::default(),
         }
     }
@@ -1102,6 +1692,7 @@ impl SplitChecks {
         }
     }
 
+    #[cfg(test)]
     fn allowed(
         &mut self,
         graph: &Graph<GeneNode, GeneEdge>,
@@ -1130,6 +1721,7 @@ impl SplitChecks {
     }
 }
 
+#[cfg(test)]
 fn split_gene_merge_allowed(
     graph: &Graph<GeneNode, GeneEdge>,
     index: &FamilyIndex,
@@ -1422,13 +2014,8 @@ pub(crate) struct ParalogStats {
     pub merge: Duration,
 }
 
-pub(crate) fn collapse_paralogs_with(
-    graph: &mut Graph<GeneNode, GeneEdge>,
-    centroid_context: &HashMap<String, Vec<(NodeIndex, usize)>>,
-    prepare: impl FnMut(&mut Graph<GeneNode, GeneEdge>, &[(NodeIndex, usize)]),
-) -> Result<()> {
+fn log_paralog_stats(graph: &Graph<GeneNode, GeneEdge>, stats: &ParalogStats) {
     let fingerprint = std::env::var_os("RUSTAROO_PARALOG_FINGERPRINT").is_some_and(|v| v != "0");
-    let stats = collapse_paralogs_nearest(graph, centroid_context, prepare)?;
     if fingerprint {
         log_graph_fingerprint(graph);
     }
@@ -1463,6 +2050,28 @@ pub(crate) fn collapse_paralogs_with(
         stats.merge.as_secs_f64(),
         stats.merges,
     );
+}
+
+pub(crate) fn collapse_paralogs_with(
+    graph: &mut Graph<GeneNode, GeneEdge>,
+    centroid_context: &HashMap<String, Vec<(NodeIndex, usize)>>,
+    prepare: impl FnMut(&mut Graph<GeneNode, GeneEdge>, &[(NodeIndex, usize)]),
+) -> Result<()> {
+    let stats = collapse_paralogs_nearest(graph, centroid_context, prepare)?;
+    log_paralog_stats(graph, &stats);
+    Ok(())
+}
+
+pub(crate) fn collapse_paralogs_deferred(
+    graph: &mut Graph<GeneNode, GeneEdge>,
+    centroid_context: &HashMap<String, Vec<(NodeIndex, usize)>>,
+) -> Result<()> {
+    let stats = collapse_paralogs_impl::<fn(&mut Graph<GeneNode, GeneEdge>, &[(NodeIndex, usize)])>(
+        graph,
+        centroid_context,
+        ParalogMode::Deferred,
+    )?;
+    log_paralog_stats(graph, &stats);
     Ok(())
 }
 
@@ -1503,6 +2112,418 @@ fn log_graph_fingerprint(graph: &Graph<GeneNode, GeneEdge>) {
     );
 }
 
+enum ParalogMode<'a, F> {
+    Eager(&'a mut F),
+    Deferred,
+}
+
+/// Degree-<=2 structural twin quotient graph for exact paralog BFS & context scoring.
+///
+/// Uncollapsed paralog copies with 1 or 2 distinct non-self neighbors that are all
+/// permanent anchors share a single quotient node keyed by `(centroid_id, a0, a1)`.
+/// Shortest-path distances, minimum-cluster ties, and 5-hop weighted context depths
+/// are preserved 100% identically while shrinking 50k-genome paralog graphs ~25-35x.
+struct TwinGraph {
+    q_of: Vec<u32>,
+    is_perm_anchor: Vec<bool>,
+    node_centroid: Vec<u32>,
+    num_centroids: usize,
+    adj: Vec<Vec<u32>>,
+    centroid: Vec<u32>,
+    multiplicity: Vec<u32>,
+    is_twin: Vec<bool>,
+    alive: Vec<bool>,
+}
+
+impl TwinGraph {
+    fn bound(&self) -> usize {
+        self.adj.len()
+    }
+
+    fn alloc_node(&mut self, centroid: u32, is_twin: bool) -> u32 {
+        let q = self.adj.len() as u32;
+        self.adj.push(Vec::new());
+        self.centroid.push(centroid);
+        self.multiplicity.push(1);
+        self.is_twin.push(is_twin);
+        self.alive.push(true);
+        q
+    }
+
+    fn build(
+        graph: &Graph<GeneNode, GeneEdge>,
+        ordered_contexts: &[(&String, &Vec<(NodeIndex, usize)>)],
+    ) -> Self {
+        let bound = graph.node_bound();
+        let mut unique_centroids: Vec<&str> = graph
+            .node_weights()
+            .filter_map(|n| n.centroid.first().map(String::as_str))
+            .collect();
+        unique_centroids.sort_unstable();
+        unique_centroids.dedup();
+        let centroid_map: fxhash::HashMap<&str, u32> = unique_centroids
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, i as u32))
+            .collect();
+        let num_centroids = unique_centroids.len();
+
+        let mut node_centroid = vec![u32::MAX; bound];
+        for node in graph.node_indices() {
+            if let Some(c) = graph[node].centroid.first() {
+                if let Some(&id) = centroid_map.get(c.as_str()) {
+                    node_centroid[node.index()] = id;
+                }
+            }
+        }
+
+        let mut is_perm_anchor = vec![true; bound];
+        for &(_, contexts) in ordered_contexts {
+            for &(node, _) in contexts {
+                if node.index() < bound {
+                    is_perm_anchor[node.index()] = false;
+                }
+            }
+        }
+
+        let mut tg = Self {
+            q_of: vec![u32::MAX; bound],
+            is_perm_anchor,
+            node_centroid,
+            num_centroids,
+            adj: Vec::new(),
+            centroid: Vec::new(),
+            multiplicity: Vec::new(),
+            is_twin: Vec::new(),
+            alive: Vec::new(),
+        };
+
+        // Pass 1: solo quotient nodes for permanent anchors.
+        for node in graph.node_indices() {
+            if tg.is_perm_anchor[node.index()] {
+                let q = tg.alloc_node(tg.node_centroid[node.index()], false);
+                tg.q_of[node.index()] = q;
+            }
+        }
+
+        // Pass 2: group degree-<=2 uncollapsed paralogs whose neighbors are all permanent anchors.
+        let mut twin_map: fxhash::HashMap<(u32, u32, u32), u32> = Default::default();
+        for node in graph.node_indices() {
+            if tg.is_perm_anchor[node.index()] {
+                continue;
+            }
+            let mut d0 = NodeIndex::end();
+            let mut d1 = NodeIndex::end();
+            let mut deg = 0u8;
+            let mut all_anchors = true;
+            for nb in graph.neighbors(node) {
+                if nb == node || nb == d0 || nb == d1 {
+                    continue;
+                }
+                if !tg.is_perm_anchor[nb.index()] {
+                    all_anchors = false;
+                    break;
+                }
+                if deg == 0 {
+                    d0 = nb;
+                    deg = 1;
+                } else if deg == 1 {
+                    d1 = nb;
+                    deg = 2;
+                } else {
+                    deg = 3;
+                    break;
+                }
+            }
+            if all_anchors && (deg == 1 || deg == 2) {
+                let (a0, a1) = if deg == 1 {
+                    (tg.q_of[d0.index()], u32::MAX)
+                } else {
+                    let x = tg.q_of[d0.index()];
+                    let y = tg.q_of[d1.index()];
+                    if x < y { (x, y) } else { (y, x) }
+                };
+                let cid = tg.node_centroid[node.index()];
+                match twin_map.entry((cid, a0, a1)) {
+                    std::collections::hash_map::Entry::Occupied(slot) => {
+                        let q = *slot.get();
+                        tg.multiplicity[q as usize] += 1;
+                        tg.q_of[node.index()] = q;
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let q = tg.alloc_node(cid, true);
+                        slot.insert(q);
+                        tg.q_of[node.index()] = q;
+                    }
+                }
+            } else {
+                let q = tg.alloc_node(tg.node_centroid[node.index()], false);
+                tg.q_of[node.index()] = q;
+            }
+        }
+
+        // Pass 3: populate unsorted, deduplicated adjacency lists.
+        for (&(_, a0, a1), &q) in &twin_map {
+            tg.adj[q as usize].push(a0);
+            tg.adj[a0 as usize].push(q);
+            if a1 != u32::MAX {
+                tg.adj[q as usize].push(a1);
+                tg.adj[a1 as usize].push(q);
+            }
+        }
+        let mut tmp = Vec::<u32>::new();
+        for node in graph.node_indices() {
+            let q = tg.q_of[node.index()];
+            if tg.is_twin[q as usize] {
+                continue;
+            }
+            tmp.clear();
+            for nb in graph.neighbors(node) {
+                let qv = tg.q_of[nb.index()];
+                if qv != q && qv != u32::MAX && !tg.is_twin[qv as usize] {
+                    tmp.push(qv);
+                }
+            }
+            if tmp.len() > 1 {
+                tmp.sort_unstable();
+                tmp.dedup();
+            }
+            tg.adj[q as usize].extend_from_slice(&tmp);
+        }
+
+        tg
+    }
+
+    fn update_after_family(
+        &mut self,
+        graph: &Graph<GeneNode, GeneEdge>,
+        contexts: &[(NodeIndex, usize)],
+        surviving: &[NodeIndex],
+        family_centroid: u32,
+    ) {
+        let mut dirty_neighbors = Vec::<u32>::new();
+        for &(node, _) in contexts {
+            let idx = node.index();
+            if idx < self.q_of.len() {
+                let q = self.q_of[idx];
+                self.q_of[idx] = u32::MAX;
+                if q != u32::MAX && self.alive[q as usize] {
+                    self.alive[q as usize] = false;
+                    let old_adj = std::mem::take(&mut self.adj[q as usize]);
+                    for nb_q in old_adj {
+                        if self.alive[nb_q as usize] {
+                            dirty_neighbors.push(nb_q);
+                        }
+                    }
+                }
+            }
+        }
+        dirty_neighbors.sort_unstable();
+        dirty_neighbors.dedup();
+        for nb_q in dirty_neighbors {
+            if self.alive[nb_q as usize] {
+                let alive = &self.alive;
+                self.adj[nb_q as usize].retain(|&x| alive[x as usize]);
+            }
+        }
+
+        let first_new_q = self.adj.len() as u32;
+        for &s in surviving {
+            let idx = s.index();
+            if idx >= self.q_of.len() {
+                let new_len = idx + 1;
+                self.q_of.resize(new_len, u32::MAX);
+                self.is_perm_anchor.resize(new_len, false);
+                self.node_centroid.resize(new_len, u32::MAX);
+            }
+            self.is_perm_anchor[idx] = true;
+            self.node_centroid[idx] = family_centroid;
+            let qs = self.alloc_node(family_centroid, false);
+            self.q_of[idx] = qs;
+        }
+        let mut tmp = Vec::<u32>::new();
+        for &s in surviving {
+            let qs = self.q_of[s.index()];
+            tmp.clear();
+            for nb in graph.neighbors(s) {
+                if nb.index() < self.q_of.len() {
+                    let qv = self.q_of[nb.index()];
+                    if qv != u32::MAX && qv != qs {
+                        tmp.push(qv);
+                    }
+                }
+            }
+            if tmp.len() > 1 {
+                tmp.sort_unstable();
+                tmp.dedup();
+            }
+            self.adj[qs as usize].extend_from_slice(&tmp);
+            for &qv in &tmp {
+                if qv < first_new_q {
+                    self.adj[qv as usize].push(qs);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct TwinScratch {
+    visited_gen: Vec<u32>,
+    aux_gen: Vec<u32>,
+    owner: Vec<u32>,
+    generation: u32,
+    reached: Vec<u32>,
+    frontier: Vec<u32>,
+    centroid_gen: Vec<(u32, u8)>,
+    centroid_epoch: u32,
+    touched: Vec<u32>,
+    scores: Vec<f64>,
+    // Per-family target bucket table reused across families by the multi-source walker.
+    q_bucket: Vec<u32>,
+    touched_q: Vec<u32>,
+    buckets: Vec<Vec<usize>>,
+}
+
+impl TwinScratch {
+    fn start_walk(&mut self, bound: usize) {
+        if self.visited_gen.len() < bound {
+            self.visited_gen.resize(bound, 0);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.visited_gen.fill(0);
+            self.generation = 1;
+        }
+    }
+
+    fn start_centroids(&mut self, num_centroids: usize) {
+        self.touched.clear();
+        if self.centroid_gen.len() < num_centroids {
+            self.centroid_gen.resize(num_centroids, (0, 0));
+        }
+        self.centroid_epoch = self.centroid_epoch.wrapping_add(1);
+        if self.centroid_epoch == 0 {
+            self.centroid_gen.fill((0, 0));
+            self.centroid_epoch = 1;
+        }
+    }
+}
+
+const INV_DIFF: [f64; 5] = [1.0, 1.0 / 2.0, 1.0 / 3.0, 1.0 / 4.0, 1.0 / 5.0];
+
+struct RefContextIndex {
+    spans: fxhash::HashMap<u32, (u32, u32)>,
+    postings: Vec<(u32, u8)>,
+}
+
+impl RefContextIndex {
+    fn build(twin_graph: &TwinGraph, references: &[NodeIndex]) -> Self {
+        let per_ref: Vec<Vec<(u32, u8)>> = if references.len() >= 4 {
+            references
+                .par_iter()
+                .map_init(TwinScratch::default, |scratch, &node| {
+                    weighted_context_twin(twin_graph, node, scratch);
+                    scratch
+                        .touched
+                        .iter()
+                        .map(|&cid| (cid, scratch.centroid_gen[cid as usize].1))
+                        .collect()
+                })
+                .collect()
+        } else {
+            let mut scratch = TwinScratch::default();
+            references
+                .iter()
+                .map(|&node| {
+                    weighted_context_twin(twin_graph, node, &mut scratch);
+                    scratch
+                        .touched
+                        .iter()
+                        .map(|&cid| (cid, scratch.centroid_gen[cid as usize].1))
+                        .collect()
+                })
+                .collect()
+        };
+
+        let mut counts: fxhash::HashMap<u32, u32> = Default::default();
+        let mut total = 0usize;
+        for ctx in &per_ref {
+            total += ctx.len();
+            for &(cid, _) in ctx {
+                *counts.entry(cid).or_insert(0) += 1;
+            }
+        }
+        let mut spans: fxhash::HashMap<u32, (u32, u32)> =
+            fxhash::HashMap::with_capacity_and_hasher(counts.len(), Default::default());
+        let mut cursor = 0u32;
+        for (cid, count) in counts {
+            spans.insert(cid, (cursor, 0));
+            cursor += count;
+        }
+        let mut postings = vec![(0u32, 0u8); total];
+        for (cluster, ctx) in per_ref.iter().enumerate() {
+            let c_u32 = cluster as u32;
+            for &(cid, depth) in ctx {
+                let (start, len) = spans.get_mut(&cid).expect("Span initialized");
+                postings[(*start + *len) as usize] = (c_u32, depth);
+                *len += 1;
+            }
+        }
+        Self { spans, postings }
+    }
+
+    #[inline]
+    fn postings(&self, cid: u32) -> &[(u32, u8)] {
+        match self.spans.get(&cid) {
+            Some(&(start, len)) => &self.postings[start as usize..(start + len) as usize],
+            None => &[],
+        }
+    }
+}
+
+#[derive(Hash, PartialEq, Eq, Clone, Copy)]
+enum FallbackSig {
+    Twin(u32),
+    Solo([u32; 4]),
+}
+
+fn fallback_signature(twin_graph: &TwinGraph, q: u32) -> Option<FallbackSig> {
+    if twin_graph.is_twin[q as usize] {
+        return Some(FallbackSig::Twin(q));
+    }
+    let adj = &twin_graph.adj[q as usize];
+    if adj.len() <= 4 {
+        let mut arr = [u32::MAX; 4];
+        arr[..adj.len()].copy_from_slice(adj);
+        arr[..adj.len()].sort_unstable();
+        return Some(FallbackSig::Solo(arr));
+    }
+    None
+}
+
+fn pick_best_free_score(scores: &[f64], taken: &[u32]) -> Option<usize> {
+    let mut best = None;
+    let mut best_score = f64::NEG_INFINITY;
+    for (cluster, &score) in scores.iter().enumerate() {
+        if taken.contains(&(cluster as u32)) {
+            continue;
+        }
+        if score > best_score {
+            best_score = score;
+            best = Some(cluster);
+        }
+    }
+    best
+}
+
+fn restore_deferred_payload(node: &mut GeneNode, payload: &ParalogPayload) {
+    node.dna.clone_from(&payload.dna);
+    node.protein.clone_from(&payload.protein);
+    node.annotation.clone_from(&payload.annotation);
+    node.description.clone_from(&payload.description);
+}
+
 /// Paralog assignment with one multi-source walk per family.
 ///
 /// Each copy takes the reference cluster minimising (distance, cluster)
@@ -1517,6 +2538,17 @@ pub(crate) fn collapse_paralogs_nearest(
     centroid_context: &HashMap<String, Vec<(NodeIndex, usize)>>,
     mut prepare: impl FnMut(&mut Graph<GeneNode, GeneEdge>, &[(NodeIndex, usize)]),
 ) -> Result<ParalogStats> {
+    collapse_paralogs_impl(graph, centroid_context, ParalogMode::Eager(&mut prepare))
+}
+
+fn collapse_paralogs_impl<F>(
+    graph: &mut Graph<GeneNode, GeneEdge>,
+    centroid_context: &HashMap<String, Vec<(NodeIndex, usize)>>,
+    mut mode: ParalogMode<'_, F>,
+) -> Result<ParalogStats>
+where
+    F: FnMut(&mut Graph<GeneNode, GeneEdge>, &[(NodeIndex, usize)]),
+{
     let started = Instant::now();
     let mut stats = ParalogStats::default();
     let mut next_order = next_creation_order(graph);
@@ -1527,9 +2559,9 @@ pub(crate) fn collapse_paralogs_nearest(
             .map(|&(node, _)| logical_node_key(graph, node))
             .min()
     });
-    let mut scratch = BfsScratch::with_adjacency_cache();
-    let mut walker = BfsScratch::default();
-    let mut pool: Vec<BfsScratch> = Vec::new();
+    let mut twin_graph = TwinGraph::build(graph, &ordered_contexts);
+    let mut walker = TwinScratch::default();
+    let mut pool: Vec<TwinScratch> = Vec::new();
     let mut targets = vec![usize::MAX; graph.node_bound()];
     // Contexts refer to original copies only. Contraction preserves every
     // external edge, so connectivity can only grow, even when slots are reused.
@@ -1538,23 +2570,60 @@ pub(crate) fn collapse_paralogs_nearest(
         components.union(edge.source().index() as u32, edge.target().index() as u32);
     }
     stats.setup += started.elapsed();
-    for (_, contexts) in ordered_contexts {
+
+    for (_, orig_contexts) in ordered_contexts {
+        if orig_contexts.is_empty() {
+            continue;
+        }
         let clock = Instant::now();
-        prepare(graph, contexts);
+        let deferred_payload: Option<(NodeIndex, ParalogPayload)> = match &mut mode {
+            ParalogMode::Eager(prepare) => {
+                prepare(graph, orig_contexts);
+                None
+            }
+            ParalogMode::Deferred => {
+                let source = orig_contexts[0].0;
+                let n = &graph[source];
+                Some((
+                    source,
+                    ParalogPayload {
+                        dna: n.dna.clone(),
+                        protein: n.protein.clone(),
+                        annotation: n.annotation.clone(),
+                        description: n.description.clone(),
+                    },
+                ))
+            }
+        };
         stats.prepare += clock.elapsed();
+
         let clock = Instant::now();
-        let mut contexts = contexts.clone();
+        let mut contexts = orig_contexts.clone();
         contexts.sort_unstable_by_key(|&(node, member)| (logical_node_key(graph, node), member));
         let mut member_paralogs = BTreeMap::<usize, Vec<NodeIndex>>::new();
         for &(node, member) in &contexts {
             member_paralogs.entry(member).or_default().push(node);
         }
         if member_paralogs.len() < 2 {
+            if let Some((source, payload)) = &deferred_payload {
+                for &(node, _) in orig_contexts {
+                    if node != *source && graph[node].dna.is_empty() {
+                        restore_deferred_payload(&mut graph[node], payload);
+                    }
+                }
+            }
             stats.grouping += clock.elapsed();
             continue;
         }
         let Some((reference_member, references)) = paralog_reference(graph, &member_paralogs)
         else {
+            if let Some((source, payload)) = &deferred_payload {
+                for &(node, _) in orig_contexts {
+                    if node != *source && graph[node].dna.is_empty() {
+                        restore_deferred_payload(&mut graph[node], payload);
+                    }
+                }
+            }
             stats.grouping += clock.elapsed();
             continue;
         };
@@ -1590,29 +2659,21 @@ pub(crate) fn collapse_paralogs_nearest(
 
         let clock = Instant::now();
         let mut nearest: Vec<Option<(usize, usize)>> = vec![None; target_roots.len()];
-        scratch.ensure_adjacency(graph.node_bound());
-        {
-            let adjacency = scratch
-                .adjacency
-                .as_deref()
-                .expect("Target walk adjacency cache");
-            stats.walks += usize::from(!reachable.is_empty());
-            let walk = walk_targets(
-                graph,
-                references,
-                &targets,
-                &reachable,
-                adjacency,
-                &mut walker,
-                |slot, cluster, distance| {
-                    debug_assert!(nearest[slot].is_none());
-                    nearest[slot] = Some((distance, cluster));
-                },
-            );
-            stats.probe_joins += walk.joins;
-            stats.probe_aborts += walk.aborts;
-            stats.probed_targets += walk.probed;
-        }
+        stats.walks += usize::from(!reachable.is_empty());
+        let walk = walk_targets_twin(
+            &twin_graph,
+            references,
+            &targets,
+            &reachable,
+            &mut walker,
+            |slot, cluster, distance| {
+                debug_assert!(nearest[slot].is_none());
+                nearest[slot] = Some((distance, cluster));
+            },
+        );
+        stats.probe_joins += walk.joins;
+        stats.probe_aborts += walk.aborts;
+        stats.probed_targets += walk.probed;
         stats.bfs += clock.elapsed();
 
         // Genomes are independent: a copy may only avoid clusters taken by
@@ -1622,8 +2683,6 @@ pub(crate) fn collapse_paralogs_nearest(
         // committed in context order.
         let clock = Instant::now();
         let mut assigned = vec![usize::MAX; contexts.len()];
-        let reference_contexts: Vec<OnceLock<BTreeMap<&str, usize>>> =
-            references.iter().map(|_| OnceLock::new()).collect();
         let mut jobs = Vec::new();
         for (&member, positions) in &genome_positions {
             let mut taken = Vec::new();
@@ -1651,24 +2710,43 @@ pub(crate) fn collapse_paralogs_nearest(
         if !jobs.is_empty() {
             let conflict_clock = Instant::now();
             stats.conflict_genomes_max = stats.conflict_genomes_max.max(jobs.len());
-            let adjacency = scratch
-                .adjacency
-                .as_deref()
-                .expect("Target walk adjacency cache");
+            let use_ref_index = jobs.len() >= 4;
+            let ref_index = OnceLock::<RefContextIndex>::new();
+            if use_ref_index {
+                let has_non_isolated_unreachable = jobs.iter().any(|job| {
+                    job.positions.iter().any(|&pos| {
+                        let node = contexts[pos].0;
+                        let slot = targets[node.index()];
+                        nearest[slot].is_none()
+                            && !twin_graph.adj[twin_graph.q_of[node.index()] as usize].is_empty()
+                    })
+                });
+                if has_non_isolated_unreachable {
+                    let _ = ref_index.set(RefContextIndex::build(&twin_graph, references));
+                }
+            }
+            let reference_contexts: Vec<OnceLock<Box<[(u32, u8)]>>> = if use_ref_index {
+                Vec::new()
+            } else {
+                references.iter().map(|_| OnceLock::new()).collect()
+            };
+            let score_cache = RwLock::new(fxhash::HashMap::<FallbackSig, Box<[f64]>>::default());
             let shared = ConflictContext {
-                graph,
+                twin_graph: &twin_graph,
                 contexts: &contexts,
                 nearest: &nearest,
                 targets: &targets,
                 target_roots: &target_roots,
                 ref_roots: &ref_roots,
                 references,
+                use_ref_index,
+                ref_index: &ref_index,
                 reference_contexts: &reference_contexts,
-                adjacency,
+                score_cache: &score_cache,
             };
-            let width = conflict_width(graph, jobs.len());
+            let width = conflict_width_for_bound(twin_graph.bound(), jobs.len());
             if pool.len() < width {
-                pool.resize_with(width, BfsScratch::default);
+                pool.resize_with(width, TwinScratch::default);
             }
             let outcomes: Vec<Result<ConflictOutcome>> = if width <= 1 {
                 jobs.iter()
@@ -1727,15 +2805,39 @@ pub(crate) fn collapse_paralogs_nearest(
         stats.assignment += clock.elapsed();
 
         let clock = Instant::now();
+        let family_centroid = twin_graph.node_centroid[contexts[0].0.index()];
+        let mut surviving = Vec::with_capacity(clusters.len());
+        let mut any_merged = false;
         for cluster in clusters {
             if cluster.len() > 1 {
+                any_merged = true;
                 stats.merges += 1;
-                let merged = merge_node_in_creation_order(graph, &cluster, &mut next_order, true)?;
-                scratch.invalidate_merge(graph, merged);
+                let merged = if let Some((_, payload)) = &deferred_payload {
+                    merge_paralog_cluster_in_creation_order(
+                        graph,
+                        &cluster,
+                        payload,
+                        &mut next_order,
+                    )?
+                } else {
+                    merge_node_in_creation_order(graph, &cluster, &mut next_order, true)?
+                };
+                surviving.push(merged);
                 for node in &cluster[1..] {
                     components.union(cluster[0].index() as u32, node.index() as u32);
                 }
+            } else {
+                let single = cluster[0];
+                if let Some((source, payload)) = &deferred_payload {
+                    if single != *source && graph[single].dna.is_empty() {
+                        restore_deferred_payload(&mut graph[single], payload);
+                    }
+                }
+                surviving.push(single);
             }
+        }
+        if any_merged {
+            twin_graph.update_after_family(graph, &contexts, &surviving, family_centroid);
         }
         stats.merge += clock.elapsed();
     }
@@ -1747,30 +2849,85 @@ fn no_paralog_context(member: usize) -> anyhow::Error {
 }
 
 /// Context-similarity choice among free clusters for an unreachable copy.
-fn fallback_cluster<'a>(
-    graph: &'a Graph<GeneNode, GeneEdge>,
+fn fallback_cluster_twin(
+    shared: &ConflictContext<'_>,
     node: NodeIndex,
-    references: &[NodeIndex],
     taken: &[u32],
-    scratch: &mut BfsScratch,
-    reference_contexts: &[OnceLock<BTreeMap<&'a str, usize>>],
+    scratch: &mut TwinScratch,
 ) -> Option<usize> {
-    let context = weighted_context(graph, node, scratch);
+    let q = shared.twin_graph.q_of[node.index()];
+    // Degree-0 fast path: empty context scores 0.0 against every cluster,
+    // so strict `>` always selects the first free cluster.
+    if shared.twin_graph.adj[q as usize].is_empty() {
+        return (0..shared.references.len()).find(|&c| !taken.contains(&(c as u32)));
+    }
+
+    if shared.use_ref_index {
+        let sig = fallback_signature(shared.twin_graph, q);
+        if let Some(sig) = sig {
+            if let Some(cached) = shared.score_cache.read().unwrap().get(&sig) {
+                return pick_best_free_score(cached, taken);
+            }
+        }
+        let ref_index = shared
+            .ref_index
+            .get_or_init(|| RefContextIndex::build(shared.twin_graph, shared.references));
+        weighted_context_twin(shared.twin_graph, node, scratch);
+        scratch.scores.clear();
+        scratch.scores.resize(shared.references.len(), 0.0);
+        // `scratch.touched` is sorted by ascending centroid_id (= lexicographical `&str`),
+        // accumulating each cluster's f64 sum in the exact same order as BTreeMap::iter().
+        for &cid in &scratch.touched {
+            let depth = scratch.centroid_gen[cid as usize].1;
+            for &(cluster, ref_depth) in ref_index.postings(cid) {
+                scratch.scores[cluster as usize] += INV_DIFF[depth.abs_diff(ref_depth) as usize];
+            }
+        }
+        let best = pick_best_free_score(&scratch.scores, taken);
+        if let Some(sig) = sig {
+            let mut map = shared.score_cache.write().unwrap();
+            map.entry(sig)
+                .or_insert_with(|| scratch.scores.as_slice().into());
+        }
+        return best;
+    }
+
+    // Small-job lazy path: compute only free reference contexts on demand.
+    weighted_context_twin(shared.twin_graph, node, scratch);
+    let context: Vec<(u32, u8)> = scratch
+        .touched
+        .iter()
+        .map(|&cid| (cid, scratch.centroid_gen[cid as usize].1))
+        .collect();
     let mut best = None;
     let mut best_score = f64::NEG_INFINITY;
-    for (cluster, cached) in reference_contexts.iter().enumerate() {
+    for (cluster, cached) in shared.reference_contexts.iter().enumerate() {
         if taken.contains(&(cluster as u32)) {
             continue;
         }
-        let reference = cached.get_or_init(|| weighted_context(graph, references[cluster], scratch));
-        let score: f64 = context
-            .iter()
-            .filter_map(|(centroid, &depth)| {
-                reference.get(centroid).map(|&reference_depth| {
-                    1.0 / (1.0 + depth.abs_diff(reference_depth) as f64)
-                })
-            })
-            .sum();
+        let reference = cached.get_or_init(|| {
+            weighted_context_twin(shared.twin_graph, shared.references[cluster], scratch);
+            scratch
+                .touched
+                .iter()
+                .map(|&cid| (cid, scratch.centroid_gen[cid as usize].1))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        // Two-pointer merge over ascending centroid IDs matches BTreeMap::iter() sum order.
+        let mut score = 0.0f64;
+        let (mut a, mut b) = (&context[..], &reference[..]);
+        while let (Some(&(ca, da)), Some(&(cb, db))) = (a.first(), b.first()) {
+            match ca.cmp(&cb) {
+                std::cmp::Ordering::Less => a = &a[1..],
+                std::cmp::Ordering::Greater => b = &b[1..],
+                std::cmp::Ordering::Equal => {
+                    score += INV_DIFF[da.abs_diff(db) as usize];
+                    a = &a[1..];
+                    b = &b[1..];
+                }
+            }
+        }
         if score > best_score {
             best_score = score;
             best = Some(cluster);
@@ -1786,15 +2943,17 @@ struct ConflictJob<'a> {
 }
 
 struct ConflictContext<'a> {
-    graph: &'a Graph<GeneNode, GeneEdge>,
+    twin_graph: &'a TwinGraph,
     contexts: &'a [(NodeIndex, usize)],
     nearest: &'a [Option<(usize, usize)>],
     targets: &'a [usize],
     target_roots: &'a [u32],
     ref_roots: &'a [u32],
     references: &'a [NodeIndex],
-    reference_contexts: &'a [OnceLock<BTreeMap<&'a str, usize>>],
-    adjacency: &'a [OnceLock<Box<[NodeIndex]>>],
+    use_ref_index: bool,
+    ref_index: &'a OnceLock<RefContextIndex>,
+    reference_contexts: &'a [OnceLock<Box<[(u32, u8)]>>],
+    score_cache: &'a RwLock<fxhash::HashMap<FallbackSig, Box<[f64]>>>,
 }
 
 #[derive(Default)]
@@ -1808,9 +2967,9 @@ struct ConflictOutcome {
     visited: usize,
 }
 
-fn conflict_width(graph: &Graph<GeneNode, GeneEdge>, jobs: usize) -> usize {
+fn conflict_width_for_bound(node_bound: usize, jobs: usize) -> usize {
     conflict_workers(
-        graph.node_bound(),
+        node_bound,
         jobs,
         rayon::current_num_threads(),
         scratch_budget_bytes(),
@@ -1850,7 +3009,7 @@ fn scratch_budget_bytes() -> usize {
     }
 }
 
-fn job_memory_limit() -> Option<u64> {
+pub(crate) fn job_memory_limit() -> Option<u64> {
     cgroup_memory_limit().or_else(mem_available)
 }
 
@@ -1919,10 +3078,10 @@ fn mem_available() -> Option<u64> {
 }
 
 /// Finish one genome's copies from its first same-genome conflict.
-fn resolve_conflicts<'a>(
-    shared: &ConflictContext<'a>,
+fn resolve_conflicts(
+    shared: &ConflictContext<'_>,
     job: &ConflictJob<'_>,
-    scratch: &mut BfsScratch,
+    scratch: &mut TwinScratch,
 ) -> Result<ConflictOutcome> {
     let mut outcome = ConflictOutcome::default();
     let mut taken = job.taken.clone();
@@ -1942,12 +3101,11 @@ fn resolve_conflicts<'a>(
                     .any(|(cluster, &r)| r == root && !taken.contains(&(cluster as u32)));
                 if free {
                     outcome.walks += 1;
-                    let (best, visited) = nearest_free_reference(
-                        shared.graph,
+                    let (best, visited) = nearest_free_reference_twin(
+                        shared.twin_graph,
                         node,
                         shared.references,
                         &taken,
-                        shared.adjacency,
                         scratch,
                     );
                     outcome.visited += visited;
@@ -1961,14 +3119,7 @@ fn resolve_conflicts<'a>(
         if best.is_none() {
             let clock = Instant::now();
             outcome.fallbacks += 1;
-            best = fallback_cluster(
-                shared.graph,
-                node,
-                shared.references,
-                &taken,
-                scratch,
-                shared.reference_contexts,
-            );
+            best = fallback_cluster_twin(shared, node, &taken, scratch);
             outcome.fallback_time += clock.elapsed();
         }
         let best = best.ok_or_else(|| no_paralog_context(job.member))?;
@@ -1978,51 +3129,71 @@ fn resolve_conflicts<'a>(
     Ok(outcome)
 }
 
-/// Bidirectional search from target to the free references: the smallest
-/// free cluster among those nearest to target, and the nodes visited.
-///
-/// Both balls grow by whole layers, always on the narrower side; the free
-/// references seed one multi-source walk in cluster order so every node is
-/// owned by its smallest nearest free cluster. Until the balls touch they
-/// are disjoint, so every contact made by the first touching layer lies on
-/// a shortest path, and every shortest path crosses that layer at a contact
-/// owned by at most its own cluster: the minimum contact owner is exact.
-fn nearest_free_reference(
-    graph: &Graph<GeneNode, GeneEdge>,
+fn nearest_free_reference_twin(
+    twin_graph: &TwinGraph,
     target: NodeIndex,
     references: &[NodeIndex],
     taken: &[u32],
-    adjacency: &[OnceLock<Box<[NodeIndex]>>],
-    scratch: &mut BfsScratch,
+    scratch: &mut TwinScratch,
 ) -> (Option<usize>, usize) {
-    let bound = graph.node_bound();
+    let qt = twin_graph.q_of[target.index()];
+    // If `target` shares a B-twin class with a free reference, distance is guaranteed
+    // to be 2 (0 impossible since target != ref; 1 impossible since all neighbors are
+    // permanent anchors). Pick the smallest free cluster sharing an anchor neighbor.
+    if twin_graph.is_twin[qt as usize] {
+        let has_free_same_twin = references
+            .iter()
+            .enumerate()
+            .any(|(c, &r)| !taken.contains(&(c as u32)) && twin_graph.q_of[r.index()] == qt);
+        if has_free_same_twin {
+            let t_nbs = &twin_graph.adj[qt as usize];
+            for (c, &r) in references.iter().enumerate() {
+                if taken.contains(&(c as u32)) {
+                    continue;
+                }
+                let qr = twin_graph.q_of[r.index()];
+                if qr == qt
+                    || twin_graph.adj[qr as usize]
+                        .iter()
+                        .any(|nb| t_nbs.contains(nb))
+                {
+                    return (Some(c), 1);
+                }
+            }
+        }
+    }
+
+    let bound = twin_graph.bound();
     scratch.start_walk(bound);
     let mark = scratch.generation;
-    if scratch.aux_generation.len() < bound {
-        scratch.aux_generation.resize(bound, 0);
+    if scratch.aux_gen.len() < bound {
+        scratch.aux_gen.resize(bound, 0);
     }
     if scratch.owner.len() < bound {
         scratch.owner.resize(bound, 0);
     }
     if mark == 1 {
-        // Generations rolled over (or this is the first walk).
-        scratch.aux_generation.fill(0);
+        scratch.aux_gen.fill(0);
     }
     scratch.frontier.clear();
     for (cluster, &node) in references.iter().enumerate() {
-        if taken.contains(&(cluster as u32)) || scratch.aux_generation[node.index()] == mark {
+        if taken.contains(&(cluster as u32)) {
             continue;
         }
-        scratch.aux_generation[node.index()] = mark;
-        scratch.owner[node.index()] = cluster as u32;
-        scratch.frontier.push(node);
+        let q = twin_graph.q_of[node.index()];
+        if scratch.aux_gen[q as usize] == mark {
+            continue;
+        }
+        scratch.aux_gen[q as usize] = mark;
+        scratch.owner[q as usize] = cluster as u32;
+        scratch.frontier.push(q);
     }
-    if scratch.aux_generation[target.index()] == mark {
-        return (Some(scratch.owner[target.index()] as usize), 1);
+    if scratch.aux_gen[qt as usize] == mark {
+        return (Some(scratch.owner[qt as usize] as usize), 1);
     }
     scratch.reached.clear();
-    scratch.reached.push(target);
-    scratch.visited_generation[target.index()] = mark;
+    scratch.reached.push(qt);
+    scratch.visited_gen[qt as usize] = mark;
     let (mut back_start, mut front_start) = (0, 0);
     loop {
         let back_width = scratch.reached.len() - back_start;
@@ -2034,15 +3205,15 @@ fn nearest_free_reference(
         if back_width <= front_width {
             let end = scratch.reached.len();
             for i in back_start..end {
-                let node = scratch.reached[i];
-                for &child in cached_neighbors(graph, node, adjacency, &mut scratch.edge_order) {
-                    let seen = &mut scratch.visited_generation[child.index()];
+                let q = scratch.reached[i];
+                for &child in &twin_graph.adj[q as usize] {
+                    let seen = &mut scratch.visited_gen[child as usize];
                     if *seen == mark {
                         continue;
                     }
                     *seen = mark;
-                    if scratch.aux_generation[child.index()] == mark {
-                        let owner = scratch.owner[child.index()];
+                    if scratch.aux_gen[child as usize] == mark {
+                        let owner = scratch.owner[child as usize];
                         best = Some(best.map_or(owner, |b| b.min(owner)));
                     } else {
                         scratch.reached.push(child);
@@ -2053,16 +3224,16 @@ fn nearest_free_reference(
         } else {
             let end = scratch.frontier.len();
             for i in front_start..end {
-                let node = scratch.frontier[i];
-                let cluster = scratch.owner[node.index()];
-                for &child in cached_neighbors(graph, node, adjacency, &mut scratch.edge_order) {
-                    let seen = &mut scratch.aux_generation[child.index()];
+                let q = scratch.frontier[i];
+                let cluster = scratch.owner[q as usize];
+                for &child in &twin_graph.adj[q as usize] {
+                    let seen = &mut scratch.aux_gen[child as usize];
                     if *seen == mark {
                         continue;
                     }
                     *seen = mark;
-                    scratch.owner[child.index()] = cluster;
-                    if scratch.visited_generation[child.index()] == mark {
+                    scratch.owner[child as usize] = cluster;
+                    if scratch.visited_gen[child as usize] == mark {
                         best = Some(best.map_or(cluster, |b| b.min(cluster)));
                     } else {
                         scratch.frontier.push(child);
@@ -2078,6 +3249,250 @@ fn nearest_free_reference(
             );
         }
     }
+}
+
+fn walk_targets_twin(
+    twin_graph: &TwinGraph,
+    sources: &[NodeIndex],
+    targets: &[usize],
+    reachable: &[NodeIndex],
+    scratch: &mut TwinScratch,
+    mut found: impl FnMut(usize, usize, usize),
+) -> TargetWalk {
+    let mut stats = TargetWalk::default();
+    let mut remaining = reachable.len();
+    if remaining == 0 {
+        return stats;
+    }
+    let bound = twin_graph.bound();
+    scratch.start_walk(bound);
+    if scratch.owner.len() < bound {
+        scratch.owner.resize(bound, 0);
+    }
+    if scratch.q_bucket.len() < bound {
+        scratch.q_bucket.resize(bound, u32::MAX);
+    }
+    for q in scratch.touched_q.drain(..) {
+        scratch.q_bucket[q as usize] = u32::MAX;
+    }
+    scratch.buckets.clear();
+    for &target in reachable {
+        let slot = targets[target.index()];
+        let q = twin_graph.q_of[target.index()];
+        let b = &mut scratch.q_bucket[q as usize];
+        if *b == u32::MAX {
+            *b = scratch.buckets.len() as u32;
+            scratch.touched_q.push(q);
+            scratch.buckets.push(vec![slot]);
+        } else {
+            scratch.buckets[*b as usize].push(slot);
+        }
+    }
+
+    let forward = scratch.generation;
+    scratch.reached.clear();
+    let mut same_twin_q = Vec::<u32>::new();
+    for (cluster, &node) in sources.iter().enumerate() {
+        let q = twin_graph.q_of[node.index()];
+        if scratch.visited_gen[q as usize] == forward {
+            continue;
+        }
+        scratch.visited_gen[q as usize] = forward;
+        scratch.owner[q as usize] = cluster as u32;
+        scratch.reached.push(q);
+        if scratch.q_bucket[q as usize] != u32::MAX {
+            // B-twin holding both a reference and non-reference targets:
+            // report at distance 2 right after Layer 0 expands into Layer 1.
+            same_twin_q.push(q);
+        }
+    }
+
+    let mut stragglers: Option<Vec<u32>> = None;
+    let mut tentative = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    while remaining > 0 && start < scratch.reached.len() {
+        let end = scratch.reached.len();
+        let width = end - start;
+        if depth >= 1 && remaining <= STRAGGLER_LIMIT && width >= remaining.max(8) * 4 {
+            let pending = stragglers.get_or_insert_with(Vec::new);
+            if pending.is_empty() {
+                pending.extend(scratch.touched_q.iter().copied());
+            }
+            pending.retain(|&q| scratch.visited_gen[q as usize] != forward);
+            let mut budget = 4 * width;
+            tentative.clear();
+            let mut complete = true;
+            for &q_target in pending.iter() {
+                let hit = probe_to_ball_twin(twin_graph, q_target, forward, scratch, &mut budget);
+                scratch.reached.truncate(end);
+                match hit {
+                    Some((extra, cluster)) => {
+                        tentative.push((q_target, cluster, depth + extra));
+                    }
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete {
+                stats.joins += 1;
+                for &(q_target, cluster, distance) in &tentative {
+                    let b = scratch.q_bucket[q_target as usize] as usize;
+                    for &slot in &scratch.buckets[b] {
+                        stats.probed += 1;
+                        found(slot, cluster, distance);
+                    }
+                }
+                return stats;
+            }
+            stats.aborts += 1;
+        }
+        depth += 1;
+        for i in start..end {
+            let q = scratch.reached[i];
+            let cluster = scratch.owner[q as usize];
+            for &child in &twin_graph.adj[q as usize] {
+                let mark = &mut scratch.visited_gen[child as usize];
+                if *mark == forward {
+                    continue;
+                }
+                *mark = forward;
+                scratch.owner[child as usize] = cluster;
+                let b = scratch.q_bucket[child as usize];
+                if b != u32::MAX {
+                    for &slot in &scratch.buckets[b as usize] {
+                        found(slot, cluster as usize, depth);
+                        remaining -= 1;
+                        if remaining == 0 {
+                            return stats;
+                        }
+                    }
+                }
+                scratch.reached.push(child);
+            }
+        }
+        if depth == 1 && !same_twin_q.is_empty() {
+            for q in same_twin_q.drain(..) {
+                let min_owner = twin_graph.adj[q as usize]
+                    .iter()
+                    .map(|&nb| scratch.owner[nb as usize])
+                    .min()
+                    .expect("B-twin class has at least one permanent anchor neighbor");
+                let b = scratch.q_bucket[q as usize] as usize;
+                for &slot in &scratch.buckets[b] {
+                    found(slot, min_owner as usize, 2);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return stats;
+                    }
+                }
+            }
+        }
+        start = end;
+    }
+    stats
+}
+
+fn probe_to_ball_twin(
+    twin_graph: &TwinGraph,
+    q_target: u32,
+    forward: u32,
+    scratch: &mut TwinScratch,
+    budget: &mut usize,
+) -> Option<(usize, usize)> {
+    scratch.generation = scratch.generation.checked_add(1)?;
+    let probe = scratch.generation;
+    let mut start = scratch.reached.len();
+    scratch.reached.push(q_target);
+    scratch.visited_gen[q_target as usize] = probe;
+    let mut distance = 0;
+    while start < scratch.reached.len() {
+        let end = scratch.reached.len();
+        distance += 1;
+        let mut best: Option<u32> = None;
+        for i in start..end {
+            let q = scratch.reached[i];
+            for &child in &twin_graph.adj[q as usize] {
+                *budget = budget.checked_sub(1)?;
+                let mark = &mut scratch.visited_gen[child as usize];
+                if *mark == forward {
+                    let owner = scratch.owner[child as usize];
+                    best = Some(best.map_or(owner, |b| b.min(owner)));
+                } else if *mark != probe {
+                    *mark = probe;
+                    if best.is_none() {
+                        scratch.reached.push(child);
+                    }
+                }
+            }
+        }
+        if let Some(cluster) = best {
+            return Some((distance, cluster as usize));
+        }
+        start = end;
+    }
+    None
+}
+
+fn weighted_context_twin(
+    twin_graph: &TwinGraph,
+    node: NodeIndex,
+    scratch: &mut TwinScratch,
+) {
+    let q0 = twin_graph.q_of[node.index()];
+    let bound = twin_graph.bound();
+    scratch.start_walk(bound);
+    scratch.start_centroids(twin_graph.num_centroids);
+    let mark = scratch.generation;
+    let c_epoch = scratch.centroid_epoch;
+    scratch.reached.clear();
+    scratch.reached.push(q0);
+    scratch.visited_gen[q0 as usize] = mark;
+    let mut start = 0usize;
+    for rem in (1u8..=5u8).rev() {
+        let end = scratch.reached.len();
+        if start == end {
+            break;
+        }
+        for i in start..end {
+            let q = scratch.reached[i];
+            for &child in &twin_graph.adj[q as usize] {
+                let seen = &mut scratch.visited_gen[child as usize];
+                if *seen != mark {
+                    *seen = mark;
+                    let cid = twin_graph.centroid[child as usize];
+                    if cid != u32::MAX {
+                        let slot = &mut scratch.centroid_gen[cid as usize];
+                        if slot.0 != c_epoch {
+                            scratch.touched.push(cid);
+                        }
+                        *slot = (c_epoch, rem);
+                    }
+                    if rem > 1 {
+                        scratch.reached.push(child);
+                    }
+                }
+            }
+        }
+        if rem == 5
+            && twin_graph.is_twin[q0 as usize]
+            && twin_graph.multiplicity[q0 as usize] >= 2
+            && !twin_graph.adj[q0 as usize].is_empty()
+        {
+            let cid = twin_graph.centroid[q0 as usize];
+            if cid != u32::MAX {
+                let slot = &mut scratch.centroid_gen[cid as usize];
+                if slot.0 != c_epoch {
+                    scratch.touched.push(cid);
+                }
+                *slot = (c_epoch, 4);
+            }
+        }
+        start = end;
+    }
+    scratch.touched.sort_unstable();
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -2098,6 +3513,7 @@ const STRAGGLER_LIMIT: usize = 64;
 /// frontier is broad, the remaining stragglers are walked backwards to the
 /// visited ball; a straggler's nearest cluster is the minimum owner among
 /// the ball nodes touched on the first reverse layer that touches the ball.
+#[cfg(test)]
 fn walk_targets(
     graph: &Graph<GeneNode, GeneEdge>,
     sources: &[NodeIndex],
@@ -2205,6 +3621,7 @@ fn walk_targets(
 }
 
 /// Reverse walk from target to the forward ball: (extra distance, cluster).
+#[cfg(test)]
 fn probe_to_ball(
     graph: &Graph<GeneNode, GeneEdge>,
     target: NodeIndex,
@@ -2446,6 +3863,7 @@ fn walk_targets_legacy(
     }
 }
 
+#[cfg(test)]
 fn weighted_context<'a>(
     graph: &'a Graph<GeneNode, GeneEdge>,
     node: NodeIndex,

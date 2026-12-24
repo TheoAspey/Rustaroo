@@ -19,25 +19,72 @@ pub struct FamilyIndex {
     pub close: Vec<HashSet<usize>>,
 }
 
+/// Compact read-only CSR representation of `FamilyIndex::close` with sorted
+/// `u32` neighbor lists, avoiding SipHash probes and scattered heap tables on
+/// the `split_gene_merge_allowed` hot path.
+pub(crate) struct CloseCsr {
+    offsets: Vec<usize>,
+    data: Vec<u32>,
+}
+
+impl CloseCsr {
+    pub(crate) fn from_index(index: &FamilyIndex) -> Result<Self> {
+        if index.close.len() > u32::MAX as usize {
+            bail!("Too many centroids for compact similarity CSR");
+        }
+        let rows: Vec<Vec<u32>> = index
+            .close
+            .par_iter()
+            .map(|set| {
+                let mut row: Vec<u32> = set.iter().map(|&v| v as u32).collect();
+                row.sort_unstable();
+                row
+            })
+            .collect();
+        let total: usize = rows.iter().map(Vec::len).sum();
+        let mut offsets = Vec::with_capacity(rows.len() + 1);
+        let mut data = Vec::with_capacity(total);
+        offsets.push(0);
+        for row in rows {
+            data.extend_from_slice(&row);
+            offsets.push(data.len());
+        }
+        Ok(Self { offsets, data })
+    }
+
+    #[inline]
+    pub(crate) fn row(&self, centroid: usize) -> &[u32] {
+        &self.data[self.offsets[centroid]..self.offsets[centroid + 1]]
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, first: usize, second: u32) -> bool {
+        self.row(first).binary_search(&second).is_ok()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ClusterScratch {
-    first: Vec<usize>,
-    touched: Vec<usize>,
-    parent: Vec<usize>,
-    sizes: Vec<usize>,
-    groups: Vec<usize>,
+    first: Vec<u32>,
+    touched: Vec<u32>,
+    parent: Vec<u32>,
+    sizes: Vec<u32>,
+    groups: Vec<u32>,
 }
 
 /// Centroids with the same single owner always occur together in a local
 /// search. Contract those keys, not whole connected components: paths via
 /// a node outside the neighbourhood must not connect two local families.
 pub(crate) struct FamilyLinks {
-    keys: Vec<Vec<usize>>,
-    links: Vec<Vec<usize>>,
+    keys: Vec<Vec<u32>>,
+    links: Vec<Vec<u32>>,
 }
 
 impl FamilyLinks {
     pub(crate) fn new(graph: &Graph<GeneNode, GeneEdge>, index: &FamilyIndex) -> Result<Self> {
+        if index.close.len() >= u32::MAX as usize {
+            bail!("Too many centroids for compact family links");
+        }
         let mut keys = vec![Vec::new(); graph.node_bound()];
         for node in graph.node_indices() {
             for name in &graph[node].centroid {
@@ -47,37 +94,40 @@ impl FamilyLinks {
                 if id >= index.close.len() {
                     bail!("Invalid family similarity index {id} for centroid {name}");
                 }
-                keys[node.index()].push(id);
+                keys[node.index()].push(id as u32);
             }
         }
-        let links = Self::project(&mut keys, &index.close);
+        let links = Self::project_usize(&mut keys, &index.close);
         Ok(Self { keys, links })
     }
 
-    pub(crate) fn compact(&mut self) {
-        self.links = Self::project(&mut self.keys, &self.links);
+    #[inline]
+    pub(crate) fn key_count(&self) -> usize {
+        self.links.len()
     }
 
-    fn project<'a, R>(nodes: &mut [Vec<usize>], rows: &'a [R]) -> Vec<Vec<usize>>
-    where
-        &'a R: IntoIterator<Item = &'a usize>,
-    {
-        let mut occurrences = vec![0usize; rows.len()];
+    pub(crate) fn compact(&mut self) {
+        self.links = Self::project_u32(&mut self.keys, &self.links);
+    }
+
+    fn remap_keys(nodes: &mut [Vec<u32>], row_count: usize) -> (Vec<u32>, Vec<Vec<u32>>) {
+        let mut occurrences = vec![0u32; row_count];
         for &id in nodes.iter().flatten() {
-            occurrences[id] += 1;
+            occurrences[id as usize] = occurrences[id as usize].saturating_add(1);
         }
-        let mut remap = vec![usize::MAX; rows.len()];
+        let mut remap = vec![u32::MAX; row_count];
         let mut links = Vec::new();
         for keys in nodes {
             let mut private = None;
             for id in keys.iter_mut() {
-                let mapped = &mut remap[*id];
-                if *mapped == usize::MAX {
+                let mapped = &mut remap[*id as usize];
+                if *mapped == u32::MAX {
                     let mut allocate = || {
+                        let next = links.len() as u32;
                         links.push(Vec::new());
-                        links.len() - 1
+                        next
                     };
-                    *mapped = if occurrences[*id] == 1 {
+                    *mapped = if occurrences[*id as usize] == 1 {
                         *private.get_or_insert_with(allocate)
                     } else {
                         allocate()
@@ -88,26 +138,53 @@ impl FamilyLinks {
             keys.sort_unstable();
             keys.dedup();
         }
-        for (old, row) in rows.iter().enumerate() {
-            let from = remap[old];
-            if from == usize::MAX {
-                continue;
-            }
-            for &to in row {
-                if let Some(&other) = remap.get(to) {
-                    if other != usize::MAX && other != from {
-                        // A link in either direction produces the same union.
-                        links[from.min(other)].push(from.max(other));
-                    }
-                }
-            }
-        }
+        (remap, links)
+    }
+
+    fn finish_links(mut links: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
         links.par_iter_mut().for_each(|row| {
             row.sort_unstable();
             row.dedup();
             row.shrink_to_fit();
         });
         links
+    }
+
+    fn project_usize(nodes: &mut [Vec<u32>], rows: &[HashSet<usize>]) -> Vec<Vec<u32>> {
+        let (remap, mut links) = Self::remap_keys(nodes, rows.len());
+        for (old, row) in rows.iter().enumerate() {
+            let from = remap[old];
+            if from == u32::MAX {
+                continue;
+            }
+            for &to in row {
+                if let Some(&other) = remap.get(to) {
+                    if other != u32::MAX && other != from {
+                        // A link in either direction produces the same union.
+                        links[from.min(other) as usize].push(from.max(other));
+                    }
+                }
+            }
+        }
+        Self::finish_links(links)
+    }
+
+    fn project_u32(nodes: &mut [Vec<u32>], rows: &[Vec<u32>]) -> Vec<Vec<u32>> {
+        let (remap, mut links) = Self::remap_keys(nodes, rows.len());
+        for (old, row) in rows.iter().enumerate() {
+            let from = remap[old];
+            if from == u32::MAX {
+                continue;
+            }
+            for &to in row {
+                if let Some(&other) = remap.get(to as usize) {
+                    if other != u32::MAX && other != from {
+                        links[from.min(other) as usize].push(from.max(other));
+                    }
+                }
+            }
+        }
+        Self::finish_links(links)
     }
 
     pub(crate) fn merge(&mut self, cluster: &[NodeIndex], merged: NodeIndex) {
@@ -131,27 +208,112 @@ impl FamilyLinks {
         scratch.begin(self.links.len(), nodes.len());
         for (position, node) in nodes.iter().enumerate() {
             for &key in &self.keys[node.index()] {
-                scratch.add(key, position);
+                scratch.add(key, position as u32);
             }
         }
         for &key in &scratch.touched {
-            let row = &self.links[key];
+            let row = &self.links[key as usize];
             if row.len() > scratch.touched.len().saturating_mul(16) {
                 for &other in &scratch.touched {
                     if row.binary_search(&other).is_ok() {
                         join(
                             &mut scratch.parent,
-                            scratch.first[key],
-                            scratch.first[other],
+                            scratch.first[key as usize],
+                            scratch.first[other as usize],
                         );
                     }
                 }
             } else {
+                let first_key = scratch.first[key as usize];
                 for &other in row {
-                    let pos = scratch.first[other];
-                    if pos != usize::MAX {
-                        join(&mut scratch.parent, scratch.first[key], pos);
+                    let pos = scratch.first[other as usize];
+                    if pos != u32::MAX {
+                        join(&mut scratch.parent, first_key, pos);
                     }
+                }
+            }
+        }
+        scratch.finish(nodes, false)
+    }
+
+    /// Parallel clustering for a single large neighborhood (`nodes.len() >= 2048`).
+    /// Union order cannot change the resulting equivalence classes, and
+    /// `scratch.finish` emits groups and members in exact `nodes` input order.
+    pub(crate) fn clusters_parallel(
+        &self,
+        nodes: &[NodeIndex],
+        scratch: &mut ClusterScratch,
+    ) -> Vec<Vec<NodeIndex>> {
+        let threads = rayon::current_num_threads();
+        if threads <= 1 || nodes.len() < 2048 {
+            return self.clusters(nodes, scratch);
+        }
+        scratch.begin(self.links.len(), nodes.len());
+        for (position, node) in nodes.iter().enumerate() {
+            for &key in &self.keys[node.index()] {
+                scratch.add(key, position as u32);
+            }
+        }
+        let touched = &scratch.touched;
+        if touched.len() < 1024 {
+            for &key in touched {
+                let row = &self.links[key as usize];
+                if row.len() > touched.len().saturating_mul(16) {
+                    for &other in touched {
+                        if row.binary_search(&other).is_ok() {
+                            join(
+                                &mut scratch.parent,
+                                scratch.first[key as usize],
+                                scratch.first[other as usize],
+                            );
+                        }
+                    }
+                } else {
+                    let first_key = scratch.first[key as usize];
+                    for &other in row {
+                        let pos = scratch.first[other as usize];
+                        if pos != u32::MAX {
+                            join(&mut scratch.parent, first_key, pos);
+                        }
+                    }
+                }
+            }
+            return scratch.finish(nodes, false);
+        }
+        let first = &scratch.first;
+        let base_parent = &scratch.parent;
+        let n_chunks = (threads * 2).min(touched.len().div_ceil(256)).max(1);
+        let chunk_size = touched.len().div_ceil(n_chunks);
+        let locals: Vec<Vec<u32>> = touched
+            .par_chunks(chunk_size)
+            .map(|chunk| {
+                let mut local = base_parent.clone();
+                for &key in chunk {
+                    let row = &self.links[key as usize];
+                    if row.len() > touched.len().saturating_mul(16) {
+                        let fk = first[key as usize];
+                        for &other in touched {
+                            if row.binary_search(&other).is_ok() {
+                                join(&mut local, fk, first[other as usize]);
+                            }
+                        }
+                    } else {
+                        let fk = first[key as usize];
+                        for &other in row {
+                            let pos = first[other as usize];
+                            if pos != u32::MAX {
+                                join(&mut local, fk, pos);
+                            }
+                        }
+                    }
+                }
+                local
+            })
+            .collect();
+        for local in locals {
+            for (pos, &p) in local.iter().enumerate() {
+                if p != pos as u32 {
+                    join(&mut scratch.parent, p, pos as u32);
                 }
             }
         }
@@ -387,7 +549,7 @@ impl FamilyIndex {
                 let index = *self.centroid_to_index.get(centroid).with_context(|| {
                     format!("Missing centroid in family similarity index: {}", centroid)
                 })?;
-                scratch.add(index, position);
+                scratch.add(index as u32, position as u32);
             }
         }
         // Union order can change the root, not the partition. Emit components
@@ -399,18 +561,20 @@ impl FamilyIndex {
             ..
         } = &mut scratch;
         for &centroid in touched.iter() {
-            if self.close[centroid].len() <= touched.len() {
-                for &neighbor in &self.close[centroid] {
+            let c_idx = centroid as usize;
+            if self.close[c_idx].len() <= touched.len() {
+                for &neighbor in &self.close[c_idx] {
                     if let Some(&other) = first.get(neighbor) {
-                        if other != usize::MAX {
-                            join(parent, first[centroid], other);
+                        if other != u32::MAX {
+                            join(parent, first[c_idx], other);
                         }
                     }
                 }
             } else {
                 for &neighbor in touched.iter() {
-                    if self.close[centroid].contains(&neighbor) {
-                        join(parent, first[centroid], first[neighbor]);
+                    let n_idx = neighbor as usize;
+                    if self.close[c_idx].contains(&n_idx) {
+                        join(parent, first[c_idx], first[n_idx]);
                     }
                 }
             }
@@ -422,19 +586,20 @@ impl FamilyIndex {
 impl ClusterScratch {
     fn begin(&mut self, keys: usize, nodes: usize) {
         for id in self.touched.drain(..) {
-            self.first[id] = usize::MAX;
+            self.first[id as usize] = u32::MAX;
         }
-        self.first.resize(keys, usize::MAX);
+        self.first.resize(keys, u32::MAX);
         self.parent.clear();
-        self.parent.extend(0..nodes);
+        self.parent.extend(0..nodes as u32);
     }
 
-    fn add(&mut self, key: usize, position: usize) {
-        if self.first[key] == usize::MAX {
-            self.first[key] = position;
+    fn add(&mut self, key: u32, position: u32) {
+        let k = key as usize;
+        if self.first[k] == u32::MAX {
+            self.first[k] = position;
             self.touched.push(key);
         } else {
-            join(&mut self.parent, self.first[key], position);
+            join(&mut self.parent, self.first[k], position);
         }
     }
 
@@ -448,40 +613,43 @@ impl ClusterScratch {
         sizes.clear();
         sizes.resize(nodes.len(), 0);
         for position in 0..nodes.len() {
-            let r = root(parent, position);
+            let r = root(parent, position as u32);
             parent[position] = r;
-            sizes[r] += 1;
+            sizes[r as usize] += 1;
         }
         let mut result = Vec::<Vec<NodeIndex>>::new();
         groups.clear();
-        groups.resize(nodes.len(), usize::MAX);
+        groups.resize(nodes.len(), u32::MAX);
         for (position, &node) in nodes.iter().enumerate() {
-            let r = parent[position];
+            let r = parent[position] as usize;
             if !include_singletons && sizes[r] == 1 {
                 continue;
             }
-            if groups[r] == usize::MAX {
-                groups[r] = result.len();
-                result.push(Vec::with_capacity(sizes[r]));
+            if groups[r] == u32::MAX {
+                groups[r] = result.len() as u32;
+                result.push(Vec::with_capacity(sizes[r] as usize));
             }
-            result[groups[r]].push(node);
+            result[groups[r] as usize].push(node);
         }
         result
     }
 }
 
-fn root(parent: &mut [usize], mut node: usize) -> usize {
-    while parent[node] != node {
-        parent[node] = parent[parent[node]];
-        node = parent[node];
+#[inline]
+fn root(parent: &mut [u32], mut node: u32) -> u32 {
+    while parent[node as usize] != node {
+        let p = parent[node as usize];
+        parent[node as usize] = parent[p as usize];
+        node = parent[node as usize];
     }
     node
 }
 
-fn join(parent: &mut [usize], first: usize, second: usize) {
+#[inline]
+fn join(parent: &mut [u32], first: u32, second: u32) {
     let first = root(parent, first);
     let second = root(parent, second);
-    parent[second] = first;
+    parent[second as usize] = first;
 }
 
 fn path_string(path: &Path) -> Result<&str> {
