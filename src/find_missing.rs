@@ -1427,7 +1427,7 @@ fn search_prepared(
         (None, [None, None], false)
     };
     let alignments = exact_dom.unwrap_or_else(|| {
-        let compute = || {
+        let mut compute = || {
             let mut align = |strand: usize| {
                 let span = hi_spans[strand]?;
                 if let Some(hit) = exact_partial[canonical ^ strand] {
