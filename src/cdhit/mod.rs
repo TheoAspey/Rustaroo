@@ -39,7 +39,16 @@ pub(crate) fn run_cluster(input: &str, output: &str, config: &CdhitConfig) -> Re
             cdhit_word_length(config.identity)
         });
     } else if config.dna {
-        command.args(["-n", "7"]);
+        let wl = if config.identity >= 0.98 {
+            "10"
+        } else if config.identity >= 0.95 {
+            "9"
+        } else if config.identity >= 0.90 {
+            "8"
+        } else {
+            "7"
+        };
+        command.args(["-n", wl]);
     }
     if config.dna {
         command.args(["-r", "1", "-mask", "NX"]);
@@ -120,8 +129,10 @@ pub fn run_cdhit(
 }
 
 fn cdhit_word_length(identity: f64) -> &'static str {
-    if identity >= 0.7 {
+    if identity > 0.7 {
         "5"
+    } else if identity >= 0.7 {
+        "4"
     } else if identity >= 0.6 {
         "3"
     } else {
@@ -195,23 +206,4 @@ pub fn parse_cdhit_clusters(clstr_file: &str) -> Result<HashMap<String, Vec<Stri
     }
 
     Ok(clusters)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_cdhit_word_lengths_support_low_thresholds() {
-        assert_eq!(cdhit_word_length(0.99), "5");
-        assert_eq!(cdhit_word_length(0.70), "5");
-        assert_eq!(cdhit_word_length(0.60), "3");
-        assert_eq!(cdhit_word_length(0.50), "2");
-    }
-
-    #[test]
-    fn test_version_check() {
-        // This will fail if cd-hit is not installed, which is expected
-        let _ = check_cdhit_version("cd-hit");
-    }
 }

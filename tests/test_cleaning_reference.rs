@@ -94,10 +94,7 @@ fn high_degree_nonmerging_cleaning_terminates_and_preserves_graph() -> Result<()
             },
         );
     }
-    let index = FamilyIndex {
-        centroid_to_index: names,
-        close: vec![Default::default(); 5],
-    };
+    let index = FamilyIndex::from_close_sets(names, vec![Default::default(); 5]);
     collapse_families_indexed(&mut graph, &mapping, &index, &[1, 2, 3], true, false, 0.1)?;
     assert_eq!(graph.node_count(), 5);
     assert_eq!(graph.edge_count(), 4);
@@ -108,10 +105,7 @@ fn high_degree_nonmerging_cleaning_terminates_and_preserves_graph() -> Result<()
 fn recycled_slots_do_not_move_new_family_centers_ahead_of_earlier_merges() -> Result<()> {
     let mut graph = Graph::default();
     let mut mapping = HashMap::new();
-    let mut index = FamilyIndex {
-        centroid_to_index: HashMap::new(),
-        close: vec![HashSet::new(); 5],
-    };
+    let mut index = FamilyIndex::from_close_sets(HashMap::new(), vec![HashSet::new(); 5]);
     for i in 0..9 {
         let family = (i + 1) / 2;
         let centroid = format!("family_{family}");

@@ -28,6 +28,52 @@ pub(crate) enum WindowFilter {
     Identity80,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HighIdentitySpans {
+    pub(crate) spans: [(usize, usize); 3],
+    pub(crate) len: u8,
+}
+
+impl HighIdentitySpans {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self { spans: [(0, 0); 3], len: 0 }
+    }
+
+    #[inline]
+    pub(crate) const fn single(lo: usize, hi: usize) -> Self {
+        Self { spans: [(lo, hi), (0, 0), (0, 0)], len: 1 }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[(usize, usize)] {
+        &self.spans[..self.len as usize]
+    }
+
+    fn from_raw(raw: &mut [(usize, usize)]) -> Self {
+        if raw.is_empty() {
+            return Self::empty();
+        }
+        raw.sort_unstable_by_key(|&(lo, _)| lo);
+        let mut out = [(0usize, 0usize); 3];
+        let mut out_len = 0usize;
+        for &(lo, hi) in raw.iter() {
+            if out_len > 0 && lo <= out[out_len - 1].1.saturating_add(2) {
+                out[out_len - 1].1 = out[out_len - 1].1.max(hi);
+            } else {
+                out[out_len] = (lo, hi);
+                out_len += 1;
+            }
+        }
+        Self { spans: out, len: out_len as u8 }
+    }
+}
+
 struct IdentityTiles {
     bits: Box<[u64]>,
     edge_width: usize,
@@ -86,14 +132,14 @@ impl IdentityTiles {
         (*self.bits.get_unchecked(slot) & mask) == mask
     }
 
-    /// Exact rejection and tight bounding span (lo, hi) within core.
-    fn locate(&self, core: &[u8], scratch: &mut Vec<u32>) -> Option<(usize, usize)> {
+    /// Exact rejection and tight disjoint bounding spans within core.
+    fn locate_spans(&self, core: &[u8], scratch: &mut Vec<u32>) -> HighIdentitySpans {
         if self.edge_hits == 0 {
-            return Some((0, core.len()));
+            return HighIdentitySpans::single(0, core.len());
         }
         let n_tiles = core.len() / 12;
         if n_tiles == 0 {
-            return None;
+            return HighIdentitySpans::empty();
         }
         let short_core = core.len() <= 2 * self.edge_width;
         let min_req = if short_core {
@@ -102,7 +148,7 @@ impl IdentityTiles {
             self.edge_hits.min(self.interior_hits)
         };
         if n_tiles < min_req {
-            return None;
+            return HighIdentitySpans::empty();
         }
         let base = core.as_ptr();
         if short_core {
@@ -111,13 +157,13 @@ impl IdentityTiles {
                 // SAFETY: idx * 12 + 12 <= core.len()
                 total_hits += usize::from(unsafe { self.hit_ptr(base.add(idx * 12)) });
                 if total_hits >= min_req {
-                    return Some((0, core.len()));
+                    return HighIdentitySpans::single(0, core.len());
                 }
                 if total_hits + (n_tiles - 1 - idx) < min_req {
-                    return None;
+                    return HighIdentitySpans::empty();
                 }
             }
-            return None;
+            return HighIdentitySpans::empty();
         }
         scratch.clear();
         let mut idx = 0usize;
@@ -139,7 +185,7 @@ impl IdentityTiles {
             if h3 { scratch.push((idx + 3) as u32); }
             idx += 4;
             if scratch.len() + (n_tiles - idx) < min_req {
-                return None;
+                return HighIdentitySpans::empty();
             }
         }
         while idx < n_tiles {
@@ -149,37 +195,33 @@ impl IdentityTiles {
             }
             idx += 1;
             if scratch.len() + (n_tiles - idx) < min_req {
-                return None;
+                return HighIdentitySpans::empty();
             }
         }
         if scratch.len() < min_req {
-            return None;
+            return HighIdentitySpans::empty();
         }
 
-        let mut min_byte = usize::MAX;
-        let mut max_byte = 0usize;
+        let mut raw = [(0usize, 0usize); 3];
+        let mut raw_len = 0usize;
 
         // Left edge (may use prefix E padding).
         let left_n = self.edge_tiles.min(n_tiles);
         let left_sum = scratch.partition_point(|&t| (t as usize) < left_n);
         if left_sum >= self.edge_hits {
-            min_byte = 0;
-            max_byte = max_byte.max((left_n * 12 + 12).min(core.len()));
-        }
-
-        // Right edge (may use suffix E padding; include +1 tile for core.len() % 12).
-        let right_n = (self.edge_tiles + 1).min(n_tiles);
-        let right_start = n_tiles - right_n;
-        let right_sum = scratch.len() - scratch.partition_point(|&t| (t as usize) < right_start);
-        if right_sum >= self.edge_hits {
-            min_byte = min_byte.min(right_start * 12);
-            max_byte = core.len();
+            let hi = (left_n * 12 + 12).min(core.len());
+            if hi > 0 {
+                raw[raw_len] = (0, hi);
+                raw_len += 1;
+            }
         }
 
         // Interior sliding window of width window_tiles via O(hits) two-pointer scan.
         if self.interior_hits == 0 {
-            return Some((0, core.len()));
+            return HighIdentitySpans::single(0, core.len());
         }
+        let mut int_min = usize::MAX;
+        let mut int_max = 0usize;
         let w = self.window_tiles.min(n_tiles);
         let mut l = 0usize;
         for r in 0..scratch.len() {
@@ -191,18 +233,34 @@ impl IdentityTiles {
                 let s_min = (tr + 1).saturating_sub(w);
                 let l_max = r + 1 - self.interior_hits;
                 let end_max = (scratch[l_max] as usize + w).min(n_tiles);
-                min_byte = min_byte.min(s_min * 12);
-                max_byte = max_byte.max((end_max * 12 + 12).min(core.len()));
+                int_min = int_min.min(s_min * 12);
+                int_max = int_max.max((end_max * 12 + 12).min(core.len()));
+            }
+        }
+        if int_min < int_max {
+            raw[raw_len] = (int_min, int_max);
+            raw_len += 1;
+        }
+
+        // Right edge (may use suffix E padding; include +1 tile for core.len() % 12).
+        let right_n = (self.edge_tiles + 1).min(n_tiles);
+        let right_start = n_tiles - right_n;
+        let right_sum = scratch.len() - scratch.partition_point(|&t| (t as usize) < right_start);
+        if right_sum >= self.edge_hits {
+            let lo = right_start * 12;
+            if lo < core.len() {
+                raw[raw_len] = (lo, core.len());
+                raw_len += 1;
             }
         }
 
-        (min_byte < max_byte).then_some((min_byte, max_byte))
+        HighIdentitySpans::from_raw(&mut raw[..raw_len])
     }
 
     #[allow(dead_code)]
     fn possible(&self, core: &[u8]) -> bool {
         let mut tmp = Vec::new();
-        self.locate(core, &mut tmp).is_some()
+        !self.locate_spans(core, &mut tmp).is_empty()
     }
 }
 
@@ -607,30 +665,34 @@ impl RefindMatcher {
         &self,
         core: &[u8],
         scratch: &mut RefindScratch,
-    ) -> Option<(usize, usize)> {
+    ) -> HighIdentitySpans {
         self.tiles
             .get_or_init(|| {
                 IdentityTiles::new(&self.query, self.window_limit(WindowFilter::HighIdentity))
             })
-            .locate(core, &mut scratch.tile_hits)
+            .locate_spans(core, &mut scratch.tile_hits)
     }
 
     pub(crate) fn align_high_identity_span(
         &self,
         core: &[u8],
-        span: (usize, usize),
+        spans: HighIdentitySpans,
         skip_exact: bool,
         scratch: &mut RefindScratch,
         padded_buf: &mut String,
     ) -> Option<Option<RefindAlignment>> {
-        let (lo, hi) = span;
+        if spans.is_empty() {
+            return Some(None);
+        }
         let padding = self.length / 2;
         if !skip_exact {
             if let Some(hit) = self.exact_match(core) {
                 return Some(Some(hit));
             }
         }
-        if (hi - lo) * 10 >= core.len() * 9 {
+        let slice = spans.as_slice();
+        let total_bp: usize = slice.iter().map(|&(lo, hi)| hi - lo).sum();
+        if total_bp * 10 >= core.len() * 9 {
             return None;
         }
         let limit = self.window_limit(WindowFilter::HighIdentity);
@@ -639,45 +701,85 @@ impl RefindMatcher {
             .get()
             .map_or((self.length + limit) / 50, |t| t.max_edits);
 
-        let (sub, coord_offset, touches_right): (&[u8], usize, bool) = if lo > 0 && hi < core.len()
-        {
-            let sub_lo = lo - 1;
-            let sub_hi = (hi + 1).min(core.len());
-            (&core[sub_lo..sub_hi], padding + sub_lo, false)
-        } else if lo == 0 && hi < core.len() {
-            let sub_hi = (hi + 1).min(core.len());
-            padded_buf.clear();
-            padded_buf.extend(std::iter::repeat('E').take(padding));
-            padded_buf.push_str(std::str::from_utf8(&core[..sub_hi]).expect("utf8"));
-            (padded_buf.as_bytes(), 0, false)
-        } else if lo > 0 && hi == core.len() {
-            let sub_lo = lo - 1;
-            padded_buf.clear();
-            padded_buf.push_str(std::str::from_utf8(&core[sub_lo..]).expect("utf8"));
-            padded_buf.extend(std::iter::repeat('E').take(padding));
-            (padded_buf.as_bytes(), padding + sub_lo, true)
-        } else {
-            return None;
-        };
+        let mut best_aln: Option<RefindAlignment> = None;
+        let mut best_dist = usize::MAX;
+        let mut cur_limit = limit;
 
-        let found = self.single_pass_endpoints_within_fast(sub, scratch, limit);
-        match found {
-            None => {
-                if !touches_right
-                    || !self.possible_padded_end(scratch, (self.length / 5).saturating_sub((self.length - padding).div_ceil(49)).max(1), (self.length - padding).div_ceil(49))
-                {
-                    return Some(None);
+        for &(lo, hi) in slice {
+            let (sub, coord_offset, touches_right): (&[u8], usize, bool) = if lo > 0 && hi < core.len() {
+                let sub_lo = lo - 1;
+                let sub_hi = (hi + 1).min(core.len());
+                (&core[sub_lo..sub_hi], padding + sub_lo, false)
+            } else if lo == 0 && hi < core.len() {
+                let sub_hi = (hi + 1).min(core.len());
+                padded_buf.clear();
+                padded_buf.extend(std::iter::repeat('E').take(padding));
+                padded_buf.push_str(std::str::from_utf8(&core[..sub_hi]).expect("utf8"));
+                (padded_buf.as_bytes(), 0, false)
+            } else if lo > 0 && hi == core.len() {
+                let sub_lo = lo - 1;
+                padded_buf.clear();
+                padded_buf.push_str(std::str::from_utf8(&core[sub_lo..]).expect("utf8"));
+                padded_buf.extend(std::iter::repeat('E').take(padding));
+                (padded_buf.as_bytes(), padding + sub_lo, true)
+            } else {
+                return None;
+            };
+
+            let span_limit = if lo > 0 && hi < core.len() {
+                cur_limit.min(max_edits)
+            } else {
+                cur_limit
+            };
+            let found = self.single_pass_endpoints_within_fast(sub, scratch, span_limit);
+            let right_ok = !touches_right
+                || !self.possible_padded_end(
+                    scratch,
+                    (self.length / 5)
+                        .saturating_sub((self.length - padding).div_ceil(49))
+                        .max(1),
+                    (self.length - padding).div_ceil(49),
+                );
+            match found {
+                None => {
+                    if !right_ok {
+                        return None;
+                    }
+                }
+                Some((best, first, last)) if best <= max_edits => {
+                    if best == best_dist {
+                        return None;
+                    }
+                    if best < best_dist {
+                        let mut aln = self.recover(sub, best, first, last, scratch);
+                        aln.start += coord_offset;
+                        aln.end += coord_offset;
+                        best_dist = best;
+                        best_aln = Some(aln);
+                        cur_limit = cur_limit.min(best);
+                    }
+                }
+                Some((best, first, last)) => {
+                    if !right_ok {
+                        return None;
+                    }
+                    let mut aln = self.recover(sub, best, first, last, scratch);
+                    if aln.distance.saturating_sub(aln.terminal_insertions) <= max_edits {
+                        if best == best_dist {
+                            return None;
+                        }
+                        if best < best_dist {
+                            aln.start += coord_offset;
+                            aln.end += coord_offset;
+                            best_dist = best;
+                            best_aln = Some(aln);
+                            cur_limit = cur_limit.min(best);
+                        }
+                    }
                 }
             }
-            Some((best, first, last)) if best <= max_edits => {
-                let mut aln = self.recover(sub, best, first, last, scratch);
-                aln.start += coord_offset;
-                aln.end += coord_offset;
-                return Some(Some(aln));
-            }
-            Some(_) => {}
         }
-        None
+        Some(best_aln)
     }
 
     #[inline(always)]
@@ -759,6 +861,101 @@ impl RefindMatcher {
     /// Only for unambiguous windows where a full exact hit passes.
     /// possible indicates whether each strand can still pass the active filter
     /// (e.g., from IdentityTiles::locate for HighIdentity).
+    /// Exact match when we already know `core[known..known + self.length] == self.query`.
+    /// Only scans `known + 1..` to preserve the last-end tie.
+    fn exact_match_from(&self, core: &[u8], known: usize) -> RefindAlignment {
+        let padding = self.length / 2;
+        let prefix_len = self.length - padding;
+        let needle_len = prefix_len.min(32);
+        let search_end = core.len() - prefix_len + needle_len;
+        let mut last_hit = known;
+        let mut pos = known + 1;
+        if pos < search_end {
+            let finder = self.prefix_finder.get_or_init(|| {
+                memchr::memmem::Finder::new(&self.query[..needle_len]).into_owned()
+            });
+            let haystack = &core[..search_end];
+            while let Some(rel) = finder.find(&haystack[pos..]) {
+                let index = pos + rel;
+                let width = self.length.min(core.len() - index);
+                if core[index..index + width] == self.query[..width] {
+                    last_hit = index;
+                }
+                pos = index + 1;
+            }
+        }
+        RefindAlignment {
+            distance: 0,
+            start: padding + last_hit,
+            end: padding + last_hit + self.length,
+            terminal_insertions: 0,
+        }
+    }
+
+    /// Strand-ordered exact dominance check where strand 0 wins all score ties
+    /// over strand 1 (matching search_prepared's strict '>' comparison).
+    /// `anchor_rel` gives optional relative start offsets in cores[0] and cores[1]
+    /// where an exact match is likely to occur.
+    pub(crate) fn dominant_exact_ordered(
+        &self,
+        cores: [&[u8]; 2],
+        possible: [bool; 2],
+        filter: WindowFilter,
+        anchor_rel: Option<[usize; 2]>,
+    ) -> ExactCheck {
+        let len = self.length;
+        if let Some([rel0, rel1]) = anchor_rel {
+            if possible[0] && rel0 + len <= cores[0].len() && &cores[0][rel0..rel0 + len] == &*self.query {
+                let hit = self.exact_match_from(cores[0], rel0);
+                if hit.end <= len / 2 + cores[0].len() {
+                    return ExactCheck::Dominant([Some(hit), None]);
+                }
+            }
+            if possible[1] && rel1 + len <= cores[1].len() && &cores[1][rel1..rel1 + len] == &*self.query {
+                let hit = self.exact_match_from(cores[1], rel1);
+                if hit.end <= len / 2 + cores[1].len()
+                    && (!possible[0] || !self.can_tie_exact_zero_del_with(cores[0], filter))
+                {
+                    return ExactCheck::Dominant([None, Some(hit)]);
+                }
+            }
+        }
+        if possible[0] {
+            if let Some(hit) = self.exact_match(cores[0]) {
+                if hit.end <= len / 2 + cores[0].len() {
+                    return ExactCheck::Dominant([Some(hit), None]);
+                }
+            }
+        }
+        let mut found = [None; 2];
+        if possible[1] {
+            if let Some(hit) = self.exact_match(cores[1]) {
+                if hit.end <= len / 2 + cores[1].len()
+                    && (!possible[0] || !self.can_tie_exact_zero_del_with(cores[0], filter))
+                {
+                    return ExactCheck::Dominant([None, Some(hit)]);
+                }
+                found[1] = Some(hit);
+            }
+        }
+        ExactCheck::Partial(found)
+    }
+
+    pub(crate) fn local_distance_hint(
+        &self,
+        local_core: &[u8],
+        scratch: &mut RefindScratch,
+        filter: WindowFilter,
+        limit_hint: usize,
+    ) -> usize {
+        let limit = self.window_limit(filter).min(limit_hint);
+        if limit == 0 || local_core.is_empty() {
+            return limit_hint;
+        }
+        self.single_pass_endpoints_within_fast(local_core, scratch, limit)
+            .map_or(limit_hint, |(best, _, _)| best.min(limit_hint))
+    }
+
     pub(crate) fn dominant_exact_with(
         &self,
         cores: [&[u8]; 2],
@@ -1196,23 +1393,29 @@ impl RefindMatcher {
         filter: WindowFilter,
         skip_exact: bool,
     ) -> Option<RefindAlignment> {
-        // The baseline x86-64 target has no popcount instruction, and the
-        // block-pruning test and traceback popcount once per column. Use the
-        // instruction when the CPU has it; results are identical either way.
+        self.align_window_hint(target, scratch, filter, skip_exact, usize::MAX)
+    }
+
+    pub(crate) fn align_window_hint(
+        &self,
+        target: &[u8],
+        scratch: &mut RefindScratch,
+        filter: WindowFilter,
+        skip_exact: bool,
+        limit_hint: usize,
+    ) -> Option<RefindAlignment> {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("bmi1")
             && std::arch::is_x86_feature_detected!("bmi2")
             && std::arch::is_x86_feature_detected!("popcnt")
         {
-            // SAFETY: CPU supports popcnt, bmi1, bmi2, checked above.
-            return unsafe { self.align_with_bmi(target, scratch, filter, skip_exact) };
+            return unsafe { self.align_with_bmi(target, scratch, filter, skip_exact, limit_hint) };
         }
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("popcnt") {
-            // SAFETY: the CPU supports popcnt, checked just above.
-            return unsafe { self.align_with_popcnt(target, scratch, filter, skip_exact) };
+            return unsafe { self.align_with_popcnt(target, scratch, filter, skip_exact, limit_hint) };
         }
-        self.align_inner(target, scratch, filter, skip_exact)
+        self.align_inner(target, scratch, filter, skip_exact, limit_hint)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1223,8 +1426,9 @@ impl RefindMatcher {
         scratch: &mut RefindScratch,
         filter: WindowFilter,
         skip_exact: bool,
+        limit_hint: usize,
     ) -> Option<RefindAlignment> {
-        self.align_inner(target, scratch, filter, skip_exact)
+        self.align_inner(target, scratch, filter, skip_exact, limit_hint)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1235,8 +1439,9 @@ impl RefindMatcher {
         scratch: &mut RefindScratch,
         filter: WindowFilter,
         skip_exact: bool,
+        limit_hint: usize,
     ) -> Option<RefindAlignment> {
-        self.align_inner(target, scratch, filter, skip_exact)
+        self.align_inner(target, scratch, filter, skip_exact, limit_hint)
     }
 
     #[inline(always)]
@@ -1246,6 +1451,7 @@ impl RefindMatcher {
         scratch: &mut RefindScratch,
         filter: WindowFilter,
         skip_exact: bool,
+        limit_hint: usize,
     ) -> Option<RefindAlignment> {
         if target.is_empty() {
             return None;
@@ -1258,7 +1464,7 @@ impl RefindMatcher {
                     return Some(hit);
                 }
             }
-            let limit = self.window_limit(filter);
+            let limit = self.window_limit(filter).min(limit_hint);
             if let Some((best, first, last)) =
                 self.single_pass_endpoints_within(target, scratch, limit)
             {

@@ -73,18 +73,22 @@ pub fn find_missing_with_ids(
         Some(ids) => ids?,
         None => load_annotation_ids(gene_data_file)?,
     };
-    // Independent reads of the graph (and of the metadata file); errors are
-    // reported in the original order.
-    let (search_list, merged_sequences) = {
-        let graph = &*graph;
-        rayon::join(
-            || build_search_list(graph, &id_to_gff),
-            || load_merged_sequences(graph, gene_data_file),
-        )
-    };
-    let search_list = search_list?;
-    let merged_sequences = merged_sequences?;
+    // Run sequentially so transient preparation buffers never overlap in RAM,
+    // preserving the original error reporting order (search_list before merged_sequences).
+    let bsl_started = Instant::now();
+    let (search_list, node_sequences) = build_search_list(&*graph, &id_to_gff)?;
+    let bsl_elapsed = bsl_started.elapsed();
+    crate::release_freed_memory();
+    let lms_started = Instant::now();
+    let merged_sequences = load_merged_sequences(&*graph, gene_data_file)?;
+    let lms_elapsed = lms_started.elapsed();
+    crate::release_freed_memory();
     let preparation_elapsed = stage_started.elapsed();
+    log::info!(
+        "Refind prep breakdown: build_search_list {:.3}s, load_merged_sequences {:.3}s",
+        bsl_elapsed.as_secs_f64(),
+        lms_elapsed.as_secs_f64()
+    );
 
     let n_searches: usize = search_list.values().map(|v| v.searches.len()).sum();
     let n_conflicts: usize = search_list.values().map(|v| v.conflicts.len()).sum();
@@ -110,27 +114,55 @@ pub fn find_missing_with_ids(
     let parallel_inner = gff_files.len() < rayon::current_num_threads().saturating_mul(2);
     let cache_budget = alignment_cache_budget_bytes();
     let cache = RefindCache::new_with_admission(cache_budget);
-    let uses = MatcherUses::new(&search_list, &merged_sequences);
+    let MergedSequences {
+        dna_pool,
+        mut by_member,
+    } = merged_sequences;
+    let uses = MatcherUses::new(&search_list, &node_sequences, &dna_pool, &by_member);
+    let mut search_by_member: Vec<Option<GenomeSearch<'_>>> =
+        (0..gff_files.len()).map(|_| None).collect();
+    for (member, genome) in search_list {
+        if member < search_by_member.len() {
+            search_by_member[member] = Some(genome);
+        }
+    }
+    if by_member.len() < gff_files.len() {
+        by_member.resize_with(gff_files.len(), Vec::new);
+    } else {
+        by_member.truncate(gff_files.len());
+    }
+    let prof = RefindProfile::default();
     let hits: Result<Vec<_>> = gff_files
         .par_iter()
         .enumerate()
+        .zip(search_by_member.into_par_iter())
+        .zip(by_member.into_par_iter())
         .map_init(
             SearchScratch::default,
-            |scratch, (member, file)| match search_list.get(&member) {
-                Some(searches) => search_gff_file_impl(
-                    file,
-                    searches,
-                    &merged_sequences,
-                    member,
-                    options,
-                    Some(&progress),
-                    &cache,
-                    parallel_inner,
-                    Some((graph, &filter_ctx)),
-                    Some(&uses),
-                    scratch,
-                )
-                .with_context(|| format!("Missing-gene search failed for {file}")),
+            |scratch, (((member, file), searches), member_merged)| match searches {
+                Some(searches) => {
+                    let res = search_gff_file_impl(
+                        file,
+                        &searches,
+                        &node_sequences,
+                        &dna_pool,
+                        &member_merged,
+                        member,
+                        options,
+                        Some(&progress),
+                        &cache,
+                        parallel_inner,
+                        Some((graph, &filter_ctx)),
+                        Some(&uses),
+                        Some(&prof),
+                        scratch,
+                    )
+                    .with_context(|| format!("Missing-gene search failed for {file}"));
+                    drop(searches);
+                    drop(member_merged);
+                    prof.flush(&mut scratch.prof);
+                    res
+                }
                 None => Ok(GenomeHits::default()),
             },
         )
@@ -145,6 +177,8 @@ pub fn find_missing_with_ids(
     let stats = cache.alignments.stats();
     drop(uses);
     drop(cache);
+    drop(dna_pool);
+    drop(node_sequences);
     let search_elapsed = search_started.elapsed();
     log::info!(
         "Refind search single-pass:{}: wall {:.3}s; {} hits, {} misses, {} evictions (strand pairs)",
@@ -154,6 +188,31 @@ pub fn find_missing_with_ids(
         stats.misses,
         stats.evictions
     );
+    log::info!(
+        "Refind thread-time breakdown: gff_io {:.2}s, conflicts {:.2}s, searches {:.2}s, filter {:.2}s",
+        prof.gff_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+        prof.conflicts_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+        prof.searches_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+        prof.filter_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+    );
+    if profile_fine_enabled() {
+        log::info!(
+            "Refind fine breakdown (thread-time): hi_locate {:.2}s ({} calls, {} rej), exact_dom {:.2}s ({} hits), align_hi_span {:.2}s ({} calls), align_win {:.2}s ({} calls: hi={}, id80={}, hc={}, full={})",
+            prof.hi_locate_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+            prof.hi_locate_calls.load(Ordering::Relaxed),
+            prof.hi_locate_reject.load(Ordering::Relaxed),
+            prof.exact_dom_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+            prof.exact_dom_hits.load(Ordering::Relaxed),
+            prof.align_hi_span_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+            prof.align_hi_span_calls.load(Ordering::Relaxed),
+            prof.align_win_ns.load(Ordering::Relaxed) as f64 * 1e-9,
+            prof.align_win_calls.load(Ordering::Relaxed),
+            prof.align_win_hi.load(Ordering::Relaxed),
+            prof.align_win_id80.load(Ordering::Relaxed),
+            prof.align_win_hc.load(Ordering::Relaxed),
+            prof.align_win_full.load(Ordering::Relaxed),
+        );
+    }
     log::debug!(
         "Refind cache: {} contended shard locks, {} insert races, {} charged bytes",
         stats.contended,
@@ -161,8 +220,6 @@ pub fn find_missing_with_ids(
         stats.charged_bytes
     );
     progress.finish_with_message("searches complete");
-    drop(search_list);
-    drop(merged_sequences);
     drop(filter_ctx);
     crate::release_freed_memory();
 
@@ -293,23 +350,33 @@ struct ConflictLocation {
 
 #[derive(Default)]
 struct GenomeSearch<'a> {
-    searches: Vec<GeneSearch<'a>>,
+    searches: Vec<GeneSearch>,
     anchor_pool: Vec<&'a str>,
     conflicts: Vec<(NodeIndex, &'a str)>,
+    #[cfg(test)]
+    test_sequences: Vec<&'a str>,
 }
 
 impl<'a> GenomeSearch<'a> {
     #[inline]
-    fn push_search(&mut self, node: NodeIndex, sequence: &'a str, anchors: &[&'a str]) {
+    fn push_search_node(&mut self, node: NodeIndex, anchors: &[&'a str]) {
         let anchor_start = self.anchor_pool.len() as u32;
         let anchor_len = anchors.len() as u32;
         self.anchor_pool.extend_from_slice(anchors);
         self.searches.push(GeneSearch {
             node,
-            sequence,
             anchor_start,
             anchor_len,
         });
+    }
+
+    #[cfg(test)]
+    fn push_search(&mut self, node: NodeIndex, sequence: &'a str, anchors: &[&'a str]) {
+        if node.index() >= self.test_sequences.len() {
+            self.test_sequences.resize(node.index() + 1, "");
+        }
+        self.test_sequences[node.index()] = sequence;
+        self.push_search_node(node, anchors);
     }
 }
 
@@ -330,14 +397,23 @@ struct MergedSequences {
     by_member: Vec<Vec<(NodeIndex, u32)>>,
 }
 
+#[inline]
+fn lookup_merged<'a>(
+    dna_pool: &'a [String],
+    entries: &[(NodeIndex, u32)],
+    node: NodeIndex,
+) -> Option<&'a str> {
+    let idx = entries
+        .binary_search_by_key(&node.index(), |(n, _)| n.index())
+        .ok()?;
+    Some(dna_pool[entries[idx].1 as usize].as_str())
+}
+
 impl MergedSequences {
     #[inline]
     fn get(&self, member: usize, node: NodeIndex) -> Option<&str> {
         let entries = self.by_member.get(member)?;
-        let idx = entries
-            .binary_search_by_key(&node.index(), |(n, _)| n.index())
-            .ok()?;
-        Some(self.dna_pool[entries[idx].1 as usize].as_str())
+        lookup_merged(&self.dna_pool, entries, node)
     }
 
     #[cfg(test)]
@@ -391,16 +467,16 @@ impl ConflictFilterContext {
     }
 }
 
-struct GeneSearch<'a> {
+#[derive(Clone, Copy)]
+struct GeneSearch {
     node: NodeIndex,
-    sequence: &'a str,
     anchor_start: u32,
     anchor_len: u32,
 }
 
-impl<'a> GeneSearch<'a> {
+impl GeneSearch {
     #[inline]
-    fn anchors<'b>(&self, pool: &'b [&'a str]) -> &'b [&'a str] {
+    fn anchors<'a, 'b>(&self, pool: &'b [&'a str]) -> &'b [&'a str] {
         let start = self.anchor_start as usize;
         let end = start + self.anchor_len as usize;
         &pool[start..end]
@@ -414,6 +490,70 @@ const ALIGNMENT_CACHE_MAX_BUDGET: usize = 4 * 1024 * MIB;
 const ALIGNMENT_CACHE_SHARDS: usize = 64;
 // Account conservatively for table/queue slots and the window allocation.
 const ALIGNMENT_ENTRY_OVERHEAD: usize = 256;
+
+
+#[derive(Default)]
+struct LocalProfile {
+    hi_locate_ns: u64,
+    hi_locate_calls: u64,
+    hi_locate_reject: u64,
+    exact_dom_ns: u64,
+    exact_dom_hits: u64,
+    align_hi_span_ns: u64,
+    align_hi_span_calls: u64,
+    align_win_ns: u64,
+    align_win_calls: u64,
+    align_win_hi: u64,
+    align_win_id80: u64,
+    align_win_hc: u64,
+    align_win_full: u64,
+}
+
+#[derive(Default)]
+struct RefindProfile {
+    gff_ns: AtomicU64,
+    conflicts_ns: AtomicU64,
+    searches_ns: AtomicU64,
+    filter_ns: AtomicU64,
+    hi_locate_ns: AtomicU64,
+    hi_locate_calls: AtomicU64,
+    hi_locate_reject: AtomicU64,
+    exact_dom_ns: AtomicU64,
+    exact_dom_hits: AtomicU64,
+    align_hi_span_ns: AtomicU64,
+    align_hi_span_calls: AtomicU64,
+    align_win_ns: AtomicU64,
+    align_win_calls: AtomicU64,
+    align_win_hi: AtomicU64,
+    align_win_id80: AtomicU64,
+    align_win_hc: AtomicU64,
+    align_win_full: AtomicU64,
+}
+
+impl RefindProfile {
+    fn flush(&self, local: &mut LocalProfile) {
+        self.hi_locate_ns.fetch_add(local.hi_locate_ns, Ordering::Relaxed);
+        self.hi_locate_calls.fetch_add(local.hi_locate_calls, Ordering::Relaxed);
+        self.hi_locate_reject.fetch_add(local.hi_locate_reject, Ordering::Relaxed);
+        self.exact_dom_ns.fetch_add(local.exact_dom_ns, Ordering::Relaxed);
+        self.exact_dom_hits.fetch_add(local.exact_dom_hits, Ordering::Relaxed);
+        self.align_hi_span_ns.fetch_add(local.align_hi_span_ns, Ordering::Relaxed);
+        self.align_hi_span_calls.fetch_add(local.align_hi_span_calls, Ordering::Relaxed);
+        self.align_win_ns.fetch_add(local.align_win_ns, Ordering::Relaxed);
+        self.align_win_calls.fetch_add(local.align_win_calls, Ordering::Relaxed);
+        self.align_win_hi.fetch_add(local.align_win_hi, Ordering::Relaxed);
+        self.align_win_id80.fetch_add(local.align_win_id80, Ordering::Relaxed);
+        self.align_win_hc.fetch_add(local.align_win_hc, Ordering::Relaxed);
+        self.align_win_full.fetch_add(local.align_win_full, Ordering::Relaxed);
+        *local = LocalProfile::default();
+    }
+}
+
+#[inline]
+fn profile_fine_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUSTAROO_PROFILE").is_some())
+}
 
 fn alignment_cache_budget_bytes() -> usize {
     match crate::clean_network::job_memory_limit() {
@@ -452,7 +592,9 @@ struct MatcherUses<'a>(crate::reference::fxhash::HashMap<&'a str, AtomicUsize>);
 impl<'a> MatcherUses<'a> {
     fn new(
         search_list: &HashMap<usize, GenomeSearch<'a>>,
-        merged_sequences: &'a MergedSequences,
+        node_sequences: &[&'a str],
+        dna_pool: &'a [String],
+        by_member: &[Vec<(NodeIndex, u32)>],
     ) -> Self {
         // Count by address first: searches share their family's sequence and
         // merged alleles are interned, so few distinct strings get hashed.
@@ -465,13 +607,14 @@ impl<'a> MatcherUses<'a> {
                 .1 += 1;
         };
         for (&member, genome) in search_list {
+            let member_entries = by_member.get(member).map(Vec::as_slice).unwrap_or(&[]);
             for &(node, _) in &genome.conflicts {
-                if let Some(sequence) = merged_sequences.get(member, node) {
+                if let Some(sequence) = lookup_merged(dna_pool, member_entries, node) {
                     add(sequence);
                 }
             }
             for search in &genome.searches {
-                add(search.sequence);
+                add(node_sequences[search.node.index()]);
             }
         }
         let mut uses: crate::reference::fxhash::HashMap<&'a str, usize> = Default::default();
@@ -895,6 +1038,7 @@ impl AlignmentCache {
 struct SearchScratch {
     alignment: RefindScratch,
     padded: String,
+    prof: LocalProfile,
 }
 
 #[cfg(test)]
@@ -907,15 +1051,24 @@ fn search_gff_file(
     progress: Option<&ProgressBar>,
     cache: &RefindCache,
 ) -> Result<GenomeHits> {
+    let empty: &[(NodeIndex, u32)] = &[];
+    let member_merged = merged_sequences
+        .by_member
+        .get(member)
+        .map(Vec::as_slice)
+        .unwrap_or(empty);
     search_gff_file_impl(
         gff_file,
         search,
-        merged_sequences,
+        &search.test_sequences,
+        &merged_sequences.dna_pool,
+        member_merged,
         member,
         options,
         progress,
         cache,
         true,
+        None,
         None,
         None,
         &mut SearchScratch::default(),
@@ -926,7 +1079,9 @@ fn search_gff_file(
 fn search_gff_file_impl(
     gff_file: &str,
     search: &GenomeSearch<'_>,
-    merged_sequences: &MergedSequences,
+    node_sequences: &[&str],
+    dna_pool: &[String],
+    member_merged: &[(NodeIndex, u32)],
     member: usize,
     options: &RefindOptions,
     progress: Option<&ProgressBar>,
@@ -934,8 +1089,10 @@ fn search_gff_file_impl(
     parallel_inner: bool,
     filter: Option<(&Graph<GeneNode, GeneEdge>, &ConflictFilterContext)>,
     uses: Option<&MatcherUses<'_>>,
+    prof: Option<&RefindProfile>,
     scratch: &mut SearchScratch,
 ) -> Result<GenomeHits> {
+    let t_gff = Instant::now();
     let raw_file = std::fs::read(gff_file)?;
     let mut markers = memchr::memmem::find_iter(&raw_file, b"##FASTA");
     let (Some(marker), None) = (markers.next(), markers.next()) else {
@@ -1052,7 +1209,7 @@ fn search_gff_file_impl(
         let &(contig_idx, _, _) = annotations
             .get(anchor)
             .with_context(|| format!("Missing conflict annotation {} in {}", anchor, gff_file))?;
-        if merged_sequences.get(member, node).is_some() {
+        if lookup_merged(dna_pool, member_merged, node).is_some() {
             needs_rc[contig_idx as usize] = true;
         }
     }
@@ -1114,7 +1271,7 @@ fn search_gff_file_impl(
                             anchor: &str|
      -> (NodeIndex, u32, usize, usize) {
         let &(contig_idx, start, end) = &annotations[anchor];
-        let (loc_start, loc_end) = if let Some(sequence) = merged_sequences.get(member, node) {
+        let (loc_start, loc_end) = if let Some(sequence) = lookup_merged(dna_pool, member_merged, node) {
             let contig = &contig_seqs[contig_idx as usize];
             let reverse = &rc_contigs[contig_idx as usize];
             let contig_id = &contig_names[contig_idx as usize];
@@ -1135,6 +1292,7 @@ fn search_gff_file_impl(
                     contig_id,
                     &cache.alignments,
                     scratch,
+                    Some((start - 1, end)),
                 )
             });
             if let Some(uses) = uses {
@@ -1154,14 +1312,42 @@ fn search_gff_file_impl(
         (node, contig_idx, loc_start, loc_end)
     };
 
-    let mut locations: crate::reference::fxhash::HashMap<NodeIndex, (u32, usize, usize)> =
-        crate::reference::fxhash::HashMap::with_capacity_and_hasher(
+    if let Some(p) = prof {
+        p.gff_ns.fetch_add(t_gff.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let t_conf = Instant::now();
+    // Keep only the last (node, anchor) per NodeIndex since locations.insert overwrites earlier ones.
+    let mut seen_conflicts: crate::reference::fxhash::HashSet<NodeIndex> =
+        crate::reference::fxhash::HashSet::with_capacity_and_hasher(
             search.conflicts.len(),
             Default::default(),
         );
+    let mut active_conflicts: Vec<(NodeIndex, &str)> = Vec::with_capacity(search.conflicts.len());
+    let mut skipped_conflicts = 0u64;
+    for &(node, anchor) in search.conflicts.iter().rev() {
+        if seen_conflicts.insert(node) {
+            active_conflicts.push((node, anchor));
+        } else {
+            skipped_conflicts += 1;
+            if let Some(uses) = uses {
+                if let Some(sequence) = lookup_merged(dna_pool, member_merged, node) {
+                    uses.release(cache, sequence);
+                }
+            }
+        }
+    }
+    if skipped_conflicts > 0 {
+        if let Some(progress) = progress {
+            progress.inc(skipped_conflicts);
+        }
+    }
+    let mut locations: crate::reference::fxhash::HashMap<NodeIndex, (u32, usize, usize)> =
+        crate::reference::fxhash::HashMap::with_capacity_and_hasher(
+            active_conflicts.len(),
+            Default::default(),
+        );
     if parallel_inner {
-        let resolved: Vec<_> = search
-            .conflicts
+        let resolved: Vec<_> = active_conflicts
             .par_iter()
             .map_init(SearchScratch::default, |scratch, &(node, anchor)| {
                 resolve_conflict(scratch, node, anchor)
@@ -1171,18 +1357,23 @@ fn search_gff_file_impl(
             locations.insert(node, (contig_idx, start, end));
         }
     } else {
-        for &(node, anchor) in &search.conflicts {
+        for &(node, anchor) in &active_conflicts {
             let (node, contig_idx, start, end) = resolve_conflict(scratch, node, anchor);
             locations.insert(node, (contig_idx, start, end));
         }
     }
 
+    if let Some(p) = prof {
+        p.conflicts_ns.fetch_add(t_conf.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let t_search = Instant::now();
     let resolve_search = |scratch: &mut SearchScratch,
-                          gene_search: &GeneSearch<'_>|
+                          gene_search: &GeneSearch|
      -> Option<(NodeIndex, u32, SearchHit)> {
+        let query_seq = node_sequences[gene_search.node.index()];
         let mut best_hit: Option<(u32, SearchHit)> = None;
         let mut best_score = 0.0;
-        let matcher = cache.get_with_uses(gene_search.sequence, uses);
+        let matcher = cache.get_with_uses(query_seq, uses);
         let mut windows = crate::reference::fxhash::HashSet::default();
 
         let anchors = gene_search.anchors(&search.anchor_pool);
@@ -1201,7 +1392,7 @@ fn search_gff_file_impl(
             }
             let found = matcher.as_ref().and_then(|matcher| {
                 search_prepared(
-                    gene_search.sequence,
+                    query_seq,
                     matcher,
                     contig_seq,
                     rc_contig,
@@ -1213,6 +1404,7 @@ fn search_gff_file_impl(
                     contig_id,
                     &cache.alignments,
                     scratch,
+                    None,
                 )
             });
             if let Some(hit) = found {
@@ -1228,7 +1420,7 @@ fn search_gff_file_impl(
         }
         drop(matcher);
         if let Some(uses) = uses {
-            uses.release(cache, gene_search.sequence);
+            uses.release(cache, query_seq);
         }
 
         let found = best_hit
@@ -1236,7 +1428,7 @@ fn search_gff_file_impl(
                 !options.only_valid_genes
                     || crate::validation::is_valid_gene(
                         &hit.sequence,
-                        &translate_refound(gene_search.sequence),
+                        &translate_refound(query_seq),
                     )
             })
             .map(|(contig_idx, hit)| (gene_search.node, contig_idx, hit));
@@ -1269,6 +1461,10 @@ fn search_gff_file_impl(
         hits.push((node, hit));
     }
 
+    if let Some(p) = prof {
+        p.searches_ns.fetch_add(t_search.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let t_filt = Instant::now();
     if let Some((graph, filter_ctx)) = filter {
         let mut nodes: Vec<NodeIndex> = locations.keys().copied().collect();
         nodes.sort_by_key(|node| filter_ctx.rank[node.index()]);
@@ -1290,6 +1486,9 @@ fn search_gff_file_impl(
             }
         }
         hits.retain(|(node, _)| !rejected.contains(node));
+        if let Some(p) = prof {
+            p.filter_ns.fetch_add(t_filt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         Ok(GenomeHits {
             hits,
             locations: BTreeMap::new(),
@@ -1343,10 +1542,33 @@ fn search_both_strands(
         contig_id,
         &cache.alignments,
         &mut SearchScratch::default(),
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn anchor_hamming_bound(query: &[u8], anchor: &[u8]) -> usize {
+    if query.is_empty() || anchor.is_empty() {
+        return usize::MAX;
+    }
+    let min_len = query.len().min(anchor.len());
+    let diff = query.len().abs_diff(anchor.len());
+    let mut prefix_mm = 0usize;
+    for (&a, &b) in query[..min_len].iter().zip(&anchor[..min_len]) {
+        prefix_mm += usize::from(a != b);
+    }
+    let best = prefix_mm + diff;
+    if diff == 0 || best <= 8 {
+        return best;
+    }
+    let mut suffix_mm = 0usize;
+    for (&a, &b) in query[query.len() - min_len..].iter().zip(&anchor[anchor.len() - min_len..]) {
+        suffix_mm += usize::from(a != b);
+    }
+    best.min(suffix_mm + diff)
+}
+
 fn search_prepared(
     query: &str,
     matcher: &CachedMatcher,
@@ -1360,6 +1582,7 @@ fn search_prepared(
     contig_id: &str,
     cache: &AlignmentCache,
     scratch: &mut SearchScratch,
+    anchor_span: Option<(usize, usize)>,
 ) -> Option<SearchHit> {
     if query.is_empty() || offset >= window_end {
         return None;
@@ -1390,7 +1613,9 @@ fn search_prepared(
     } else {
         filter
     };
-    let hi_spans: [Option<(usize, usize)>; 2] = if filter == WindowFilter::HighIdentity {
+    let fine = profile_fine_enabled();
+    let t_hi = fine.then(Instant::now);
+    let hi_spans: [crate::alignment::HighIdentitySpans; 2] = if filter == WindowFilter::HighIdentity {
         [
             matcher
                 .matcher
@@ -1400,58 +1625,144 @@ fn search_prepared(
                 .locate_high_identity(targets[1].as_bytes(), &mut scratch.alignment),
         ]
     } else {
-        [Some((0, targets[0].len())), Some((0, targets[1].len()))]
+        [
+            crate::alignment::HighIdentitySpans::single(0, targets[0].len()),
+            crate::alignment::HighIdentitySpans::single(0, targets[1].len()),
+        ]
     };
-    if hi_spans[0].is_none() && hi_spans[1].is_none() {
+    if let Some(t) = t_hi {
+        if filter == WindowFilter::HighIdentity {
+            scratch.prof.hi_locate_ns += t.elapsed().as_nanos() as u64;
+            scratch.prof.hi_locate_calls += 1;
+        }
+    }
+    if hi_spans[0].is_empty() && hi_spans[1].is_empty() {
+        if fine {
+            scratch.prof.hi_locate_reject += 1;
+        }
         return None;
     }
     let canonical = usize::from(targets[1] < targets[0]);
+    let t_ex = fine.then(Instant::now);
     let (exact_dom, exact_partial, exact_checked) = if matches!(
         filter,
         WindowFilter::HighCoverage | WindowFilter::Identity80 | WindowFilter::HighIdentity
     ) && threshold < 1.0
         && prop_match < 1.0
     {
-        match matcher.matcher.dominant_exact_with(
-            [
-                targets[canonical].as_bytes(),
-                targets[canonical ^ 1].as_bytes(),
-            ],
-            [hi_spans[canonical].is_some(), hi_spans[canonical ^ 1].is_some()],
+        let anchor_rel = anchor_span.and_then(|(a_start, a_end)| {
+            (a_start >= offset && a_end <= window_end && a_end - a_start == query.len())
+                .then(|| [a_start - offset, window_end - a_end])
+        });
+        match matcher.matcher.dominant_exact_ordered(
+            [targets[0].as_bytes(), targets[1].as_bytes()],
+            [!hi_spans[0].is_empty(), !hi_spans[1].is_empty()],
             filter,
+            anchor_rel,
         ) {
-            ExactCheck::Dominant(res) => (Some(res), [None, None], true),
-            ExactCheck::Partial(partial) => (None, partial, true),
+            ExactCheck::Dominant(res) => (Some([res[canonical], res[canonical ^ 1]]), [None, None], true),
+            ExactCheck::Partial(partial) => (None, [partial[canonical], partial[canonical ^ 1]], true),
         }
     } else {
         (None, [None, None], false)
     };
+    if let Some(t) = t_ex {
+        scratch.prof.exact_dom_ns += t.elapsed().as_nanos() as u64;
+        if exact_dom.is_some() {
+            scratch.prof.exact_dom_hits += 1;
+        }
+    }
     let alignments = exact_dom.unwrap_or_else(|| {
         let mut compute = || {
             let mut align = |strand: usize| {
-                let span = hi_spans[strand]?;
+                let span = hi_spans[strand];
+                if span.is_empty() { return None; }
                 if let Some(hit) = exact_partial[canonical ^ strand] {
                     return Some(hit);
                 }
                 if filter == WindowFilter::HighIdentity {
                     let core = targets[strand].as_bytes();
-                    if let Some(definitive) = matcher.matcher.align_high_identity_span(
+                    let t_s = fine.then(Instant::now);
+                    let res = matcher.matcher.align_high_identity_span(
                         core,
                         span,
                         exact_checked,
                         &mut scratch.alignment,
                         &mut scratch.padded,
-                    ) {
+                    );
+                    if let Some(t) = t_s {
+                        scratch.prof.align_hi_span_ns += t.elapsed().as_nanos() as u64;
+                        scratch.prof.align_hi_span_calls += 1;
+                    }
+                    if let Some(definitive) = res {
                         return definitive;
                     }
                 }
+                let t_w = fine.then(Instant::now);
+                let mut limit_hint = if let Some((a_start, a_end)) = anchor_span {
+                    if a_start >= offset && a_end <= window_end && !has_ambig {
+                        let slice = if strand == 0 {
+                            &contig.as_bytes()[a_start..a_end]
+                        } else {
+                            &reverse.as_bytes()[contig.len() - a_end..contig.len() - a_start]
+                        };
+                        anchor_hamming_bound(query.as_bytes(), slice)
+                    } else {
+                        usize::MAX
+                    }
+                } else {
+                    usize::MAX
+                };
+                if limit_hint > 16
+                    && matches!(filter, WindowFilter::Identity80 | WindowFilter::HighCoverage)
+                    && !has_ambig
+                {
+                    if let Some((a_start, a_end)) = anchor_span {
+                        if a_start >= offset && a_end <= window_end && targets[strand].len() > query.len() * 3 {
+                            let extra = query.len() + 64;
+                            let (rel_lo, rel_hi) = if strand == 0 {
+                                (
+                                    (a_start - offset).saturating_sub(extra),
+                                    (a_end - offset).saturating_add(extra).min(targets[0].len()),
+                                )
+                            } else {
+                                let tlen = targets[1].len();
+                                let r_start = window_end - a_end;
+                                let r_end = window_end - a_start;
+                                (
+                                    r_start.saturating_sub(extra),
+                                    r_end.saturating_add(extra).min(tlen),
+                                )
+                            };
+                            let local = &targets[strand].as_bytes()[rel_lo..rel_hi];
+                            limit_hint = matcher.matcher.local_distance_hint(
+                                local,
+                                &mut scratch.alignment,
+                                filter,
+                                limit_hint,
+                            );
+                        }
+                    }
+                }
                 pad_target(&mut scratch.padded, targets[strand], padding);
-                matcher.matcher.align_window_opt(
+                let res = matcher.matcher.align_window_hint(
                     scratch.padded.as_bytes(),
                     &mut scratch.alignment,
                     filter,
                     exact_checked,
-                )
+                    limit_hint,
+                );
+                if let Some(t) = t_w {
+                    scratch.prof.align_win_ns += t.elapsed().as_nanos() as u64;
+                    scratch.prof.align_win_calls += 1;
+                    match filter {
+                        WindowFilter::HighIdentity => scratch.prof.align_win_hi += 1,
+                        WindowFilter::Identity80 => scratch.prof.align_win_id80 += 1,
+                        WindowFilter::HighCoverage => scratch.prof.align_win_hc += 1,
+                        WindowFilter::Full => scratch.prof.align_win_full += 1,
+                    }
+                }
+                res
             };
             let first = align(canonical);
             let second = if targets[0] == targets[1] {
@@ -1738,13 +2049,14 @@ pub fn load_annotation_ids_from(
 fn build_search_list<'a, M: crate::output::StringLookup + Sync>(
     graph: &'a Graph<GeneNode, GeneEdge>,
     id_to_gff: &'a M,
-) -> Result<HashMap<usize, GenomeSearch<'a>>> {
+) -> Result<(HashMap<usize, GenomeSearch<'a>>, Vec<&'a str>)> {
     const SEARCH_SHARDS: usize = 64;
     const DENSE_MEMBER_LIMIT: usize = 262_144;
 
     let bound = petgraph::visit::NodeIndexable::node_bound(graph);
     let mut is_query = vec![false; bound];
-    let mut query_nodes: Vec<(NodeIndex, &'a str)> = Vec::new();
+    let mut node_sequences: Vec<&'a str> = vec![""; bound];
+    let mut query_nodes: Vec<NodeIndex> = Vec::new();
     for node_idx in graph.node_indices() {
         let node = &graph[node_idx];
         if node.dna.is_empty() {
@@ -1760,10 +2072,11 @@ fn build_search_list<'a, M: crate::output::StringLookup + Sync>(
             continue;
         }
         is_query[node_idx.index()] = true;
-        query_nodes.push((node_idx, query_seq.as_str()));
+        node_sequences[node_idx.index()] = query_seq.as_str();
+        query_nodes.push(node_idx);
     }
     if query_nodes.is_empty() {
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), node_sequences));
     }
 
     // Resolve exactly those nodes adjacent to at least one valid query node
@@ -1806,140 +2119,154 @@ fn build_search_list<'a, M: crate::output::StringLookup + Sync>(
         resolved[node.index()] = ids;
     }
 
-    // Partition conflict locations by genome shard in parallel.
-    let conflict_chunk_size = resolve_nodes
-        .len()
-        .div_ceil(rayon::current_num_threads().max(1))
-        .max(1);
-    let conflict_chunks: Vec<Vec<Vec<(usize, NodeIndex, &'a str)>>> = resolve_nodes
-        .par_chunks(conflict_chunk_size)
-        .map(|chunk| {
-            let mut by_shard: Vec<Vec<(usize, NodeIndex, &'a str)>> =
-                (0..SEARCH_SHARDS).map(|_| Vec::new()).collect();
-            for &neighbor_idx in chunk {
-                for &(member, gff_id) in &resolved[neighbor_idx.index()] {
-                    by_shard[member % SEARCH_SHARDS].push((member, neighbor_idx, gff_id));
-                }
-            }
-            by_shard
-        })
-        .collect();
+    let mut shard_maps: Vec<HashMap<usize, GenomeSearch<'a>>> =
+        (0..SEARCH_SHARDS).map(|_| HashMap::new()).collect();
 
-    // Partition query nodes into contiguous chunks (preserving exact NodeIndex order
-    // within and across chunks) and emit searches into 64 genome shards.
+    // Phase A: partition conflict locations by genome shard in 4 waves so
+    // transient conflict buffers stay small, then sort/dedup and drop immediately.
+    let threads = rayon::current_num_threads().max(1);
+    let conflict_wave_size = resolve_nodes.len().div_ceil(4).max(1);
+    for wave in resolve_nodes.chunks(conflict_wave_size) {
+        let sub_size = wave.len().div_ceil(threads).max(1);
+        let conflict_chunks: Vec<Vec<Vec<(usize, NodeIndex, &'a str)>>> = wave
+            .par_chunks(sub_size)
+            .map(|chunk| {
+                let mut by_shard: Vec<Vec<(usize, NodeIndex, &'a str)>> =
+                    (0..SEARCH_SHARDS).map(|_| Vec::new()).collect();
+                for &neighbor_idx in chunk {
+                    for &(member, gff_id) in &resolved[neighbor_idx.index()] {
+                        by_shard[member % SEARCH_SHARDS].push((member, neighbor_idx, gff_id));
+                    }
+                }
+                by_shard
+            })
+            .collect();
+        shard_maps
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(s, map)| {
+                for c_chunk in &conflict_chunks {
+                    for &(member, neighbor_idx, gff_id) in &c_chunk[s] {
+                        map.entry(member)
+                            .or_default()
+                            .conflicts
+                            .push((neighbor_idx, gff_id));
+                    }
+                }
+            });
+    }
+    shard_maps.par_iter_mut().for_each(|map| {
+        for genome in map.values_mut() {
+            genome.conflicts.sort_unstable();
+            genome.conflicts.dedup();
+            genome.conflicts.shrink_to_fit();
+        }
+    });
+
+    // Phase B: emit searches in 8 contiguous waves (preserving exact NodeIndex
+    // order within and across waves) and merge each wave into shard_maps before
+    // dropping it, capping transient RAM at ~1/8th.
     struct SearchChunk<'a> {
-        by_shard: Vec<Vec<(usize, GeneSearch<'a>)>>,
+        by_shard: Vec<Vec<(usize, GeneSearch)>>,
         anchors: Vec<&'a str>,
     }
-    let query_chunk_size = query_nodes
-        .len()
-        .div_ceil(rayon::current_num_threads().max(1))
-        .max(1);
-    let search_chunks: Vec<SearchChunk<'a>> = query_nodes
-        .par_chunks(query_chunk_size)
-        .map(|chunk| {
-            let mut by_shard: Vec<Vec<(usize, GeneSearch<'a>)>> =
-                (0..SEARCH_SHARDS).map(|_| Vec::new()).collect();
-            let mut anchors: Vec<&'a str> = Vec::new();
-            let mut member_gen: Vec<u32> = Vec::new();
-            let mut epoch = 0u32;
-            let mut pairs: Vec<(usize, &'a str)> = Vec::new();
+    let query_wave_size = query_nodes.len().div_ceil(8).max(1);
+    for wave in query_nodes.chunks(query_wave_size) {
+        let sub_size = wave.len().div_ceil(threads).max(1);
+        let search_chunks: Vec<SearchChunk<'a>> = wave
+            .par_chunks(sub_size)
+            .map(|chunk| {
+                let mut by_shard: Vec<Vec<(usize, GeneSearch)>> =
+                    (0..SEARCH_SHARDS).map(|_| Vec::new()).collect();
+                let mut anchors: Vec<&'a str> = Vec::new();
+                let mut member_gen: Vec<u32> = Vec::new();
+                let mut epoch = 0u32;
+                let mut pairs: Vec<(usize, &'a str)> = Vec::new();
 
-            for &(node_idx, query_seq) in chunk {
-                let node = &graph[node_idx];
-                epoch = epoch.wrapping_add(1);
-                if epoch == 0 {
-                    member_gen.fill(0);
-                    epoch = 1;
-                }
-                let mut has_sparse = false;
-                for &m in &node.members {
-                    if m < DENSE_MEMBER_LIMIT {
-                        if m >= member_gen.len() {
-                            member_gen.resize(m + 1, 0);
-                        }
-                        member_gen[m] = epoch;
-                    } else {
-                        has_sparse = true;
+                for &node_idx in chunk {
+                    let node = &graph[node_idx];
+                    epoch = epoch.wrapping_add(1);
+                    if epoch == 0 {
+                        member_gen.fill(0);
+                        epoch = 1;
                     }
-                }
-
-                pairs.clear();
-                for neighbor_idx in graph.neighbors(node_idx) {
-                    for &(member, gff_id) in &resolved[neighbor_idx.index()] {
-                        let present = if member < DENSE_MEMBER_LIMIT {
-                            member < member_gen.len() && member_gen[member] == epoch
-                        } else if has_sparse {
-                            node.members.contains(&member)
+                    let mut has_sparse = false;
+                    for &m in &node.members {
+                        if m < DENSE_MEMBER_LIMIT {
+                            if m >= member_gen.len() {
+                                member_gen.resize(m + 1, 0);
+                            }
+                            member_gen[m] = epoch;
                         } else {
-                            false
-                        };
-                        if !present {
-                            pairs.push((member, gff_id));
+                            has_sparse = true;
                         }
                     }
-                }
-                if pairs.is_empty() {
-                    continue;
-                }
-                // Sorting by (member, gff_id) and deduplicating matches BTreeSet<&str>
-                // anchor order and emits one GeneSearch per missing genome for this node.
-                pairs.sort_unstable();
-                pairs.dedup();
-                let mut i = 0;
-                while i < pairs.len() {
-                    let member = pairs[i].0;
-                    let start = anchors.len() as u32;
-                    while i < pairs.len() && pairs[i].0 == member {
-                        anchors.push(pairs[i].1);
-                        i += 1;
+
+                    pairs.clear();
+                    for neighbor_idx in graph.neighbors(node_idx) {
+                        for &(member, gff_id) in &resolved[neighbor_idx.index()] {
+                            let present = if member < DENSE_MEMBER_LIMIT {
+                                member < member_gen.len() && member_gen[member] == epoch
+                            } else if has_sparse {
+                                node.members.contains(&member)
+                            } else {
+                                false
+                            };
+                            if !present {
+                                pairs.push((member, gff_id));
+                            }
+                        }
                     }
-                    let len = (anchors.len() as u32) - start;
-                    by_shard[member % SEARCH_SHARDS].push((
-                        member,
-                        GeneSearch {
-                            node: node_idx,
-                            sequence: query_seq,
-                            anchor_start: start,
-                            anchor_len: len,
-                        },
-                    ));
+                    if pairs.is_empty() {
+                        continue;
+                    }
+                    pairs.sort_unstable();
+                    pairs.dedup();
+                    let mut i = 0;
+                    while i < pairs.len() {
+                        let member = pairs[i].0;
+                        let start = anchors.len() as u32;
+                        while i < pairs.len() && pairs[i].0 == member {
+                            anchors.push(pairs[i].1);
+                            i += 1;
+                        }
+                        let len = (anchors.len() as u32) - start;
+                        by_shard[member % SEARCH_SHARDS].push((
+                            member,
+                            GeneSearch {
+                                node: node_idx,
+                                anchor_start: start,
+                                anchor_len: len,
+                            },
+                        ));
+                    }
                 }
-            }
 
-            SearchChunk { by_shard, anchors }
-        })
-        .collect();
+                SearchChunk { by_shard, anchors }
+            })
+            .collect();
 
-    // Merge chunks in exact chunk order per genome shard in parallel, and sort/dedup conflicts.
-    let shard_maps: Vec<HashMap<usize, GenomeSearch<'a>>> = (0..SEARCH_SHARDS)
-        .into_par_iter()
-        .map(|s| {
-            let mut map: HashMap<usize, GenomeSearch<'a>> = HashMap::new();
-            for chunk in &search_chunks {
-                for &(member, ref gs) in &chunk.by_shard[s] {
-                    map.entry(member).or_default().push_search(
-                        gs.node,
-                        gs.sequence,
-                        gs.anchors(&chunk.anchors),
-                    );
+        shard_maps
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(s, map)| {
+                for chunk in &search_chunks {
+                    for &(member, gs) in &chunk.by_shard[s] {
+                        map.entry(member).or_default().push_search_node(
+                            gs.node,
+                            gs.anchors(&chunk.anchors),
+                        );
+                    }
                 }
-            }
-            for c_chunk in &conflict_chunks {
-                for &(member, neighbor_idx, gff_id) in &c_chunk[s] {
-                    map.entry(member)
-                        .or_default()
-                        .conflicts
-                        .push((neighbor_idx, gff_id));
-                }
-            }
-            for genome in map.values_mut() {
-                genome.conflicts.sort_unstable();
-                genome.conflicts.dedup();
-            }
-            map
-        })
-        .collect();
+            });
+    }
+
+    shard_maps.par_iter_mut().for_each(|map| {
+        for genome in map.values_mut() {
+            genome.searches.shrink_to_fit();
+            genome.anchor_pool.shrink_to_fit();
+        }
+    });
 
     let total_genomes: usize = shard_maps.iter().map(HashMap::len).sum();
     let mut search_list = HashMap::with_capacity(total_genomes);
@@ -1947,7 +2274,7 @@ fn build_search_list<'a, M: crate::output::StringLookup + Sync>(
         search_list.extend(shard_map);
     }
 
-    Ok(search_list)
+    Ok((search_list, node_sequences))
 }
 
 fn load_merged_sequences(
@@ -2039,7 +2366,17 @@ fn load_merged_sequences(
             true
         }
     };
-    let mut dna_index: crate::reference::fxhash::HashMap<String, u32> = Default::default();
+    const DNA_SHARDS: usize = 64;
+    const DNA_SHIFT: u32 = 26;
+    const DNA_MASK: u32 = (1 << DNA_SHIFT) - 1;
+    let dna_shard_of = |s: &str| -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut h = crate::reference::fxhash::FxHasher::default();
+        s.hash(&mut h);
+        (h.finish() as usize) & (DNA_SHARDS - 1)
+    };
+    let mut dna_shards: Vec<crate::reference::fxhash::HashMap<String, u32>> =
+        (0..DNA_SHARDS).map(|_| Default::default()).collect();
 
     if !has_header {
         anyhow::bail!("Missing gene metadata for merged nodes");
@@ -2047,173 +2384,236 @@ fn load_merged_sequences(
 
     let body_start = lines.position();
     drop(lines);
+    let threads = rayon::current_num_threads().max(1);
     let ranges = crate::line_reader::line_chunks(
         gene_data_file,
         body_start,
-        rayon::current_num_threads().min(32),
+        threads.saturating_mul(4).min(64),
     )?;
     let packed_ref = &packed_shards;
     let other_ref = &other_ids;
-    type MergedRow = (Option<(u32, u32, u32)>, Option<String>, usize, NodeIndex, u32);
     struct MergedChunk {
         pool: Vec<String>,
-        by_shard: Vec<Vec<MergedRow>>,
+        packed_by_shard: Vec<Vec<((u32, u32, u32), NodeIndex, u32)>>,
+        other_by_shard: Vec<Vec<(String, usize, NodeIndex, u32)>>,
     }
-    let chunks: Result<Vec<MergedChunk>> = ranges
-        .into_par_iter()
-        .map(|(start, end)| {
-            let mut local_index: crate::reference::fxhash::HashMap<String, u32> =
-                Default::default();
-            let mut by_shard: Vec<Vec<MergedRow>> =
-                (0..MERGED_SHARDS).map(|_| Vec::new()).collect();
-            let mut reader = LineReader::open_range(gene_data_file, start, end)?;
-            while let Some(line) = reader.next_line() {
-                let line = line?;
-                let mut fields = [""; 7];
-                let mut field_count = 0;
-                for f in line.splitn(7, ',') {
-                    fields[field_count] = f;
-                    field_count += 1;
-                }
-                if field_count < 6 {
-                    anyhow::bail!("Invalid gene metadata in {}", gene_data_file);
-                }
-                let packed = crate::network::parse_packed_seq_id(fields[2]);
-                let node = if let Some(key) = packed {
-                    packed_ref[(key.0 as usize) % MERGED_SHARDS]
-                        .get(&key)
-                        .copied()
-                } else {
-                    other_ref.get(fields[2]).copied()
-                };
-                let Some(node) = node else {
-                    continue;
-                };
-                let member: usize = if let Some((m, _, _)) = packed {
-                    m as usize
-                } else {
-                    fields[2]
-                        .split('_')
-                        .next()
-                        .context("Missing member in sequence ID")?
-                        .parse()?
-                };
-                let seq = fields[5];
-                let local_id = if let Some(&id) = local_index.get(seq) {
-                    id
-                } else {
-                    let id = u32::try_from(local_index.len())
-                        .context("Too many unique merged DNA sequences")?;
-                    local_index.insert(seq.to_string(), id);
-                    id
-                };
-                by_shard[member % MERGED_SHARDS].push((
-                    packed,
-                    if packed.is_some() {
-                        None
-                    } else {
-                        Some(fields[2].to_string())
-                    },
-                    member,
-                    node,
-                    local_id,
-                ));
+    struct ShardAcc {
+        seen_packed: crate::reference::fxhash::HashSet<(u32, u32, u32)>,
+        seen_other: crate::reference::fxhash::HashSet<String>,
+        entries: crate::reference::fxhash::HashMap<(usize, NodeIndex), u32>,
+        found: usize,
+        max_member: usize,
+    }
+    let mut shard_accs: Vec<ShardAcc> = (0..MERGED_SHARDS)
+        .map(|s| {
+            let expected = packed_shards[s].len();
+            ShardAcc {
+                seen_packed: crate::reference::fxhash::HashSet::with_capacity_and_hasher(
+                    expected,
+                    Default::default(),
+                ),
+                seen_other: Default::default(),
+                entries: crate::reference::fxhash::HashMap::with_capacity_and_hasher(
+                    expected,
+                    Default::default(),
+                ),
+                found: 0,
+                max_member: 0,
             }
-            let mut pool = vec![String::new(); local_index.len()];
-            for (seq, id) in local_index {
-                pool[id as usize] = seq;
-            }
-            Ok(MergedChunk { pool, by_shard })
         })
         .collect();
-    let chunks = chunks?;
 
-    // Intern unique DNA sequences across chunks into a single global pool.
-    let mut remaps: Vec<Vec<u32>> = Vec::with_capacity(chunks.len());
-    for chunk in &chunks {
-        let mut remap = Vec::with_capacity(chunk.pool.len());
-        for seq in &chunk.pool {
-            let id = if let Some(&id) = dna_index.get(seq.as_str()) {
-                id
-            } else {
-                let id = u32::try_from(dna_index.len())
-                    .context("Too many unique merged DNA sequences")?;
-                if id == u32::MAX {
-                    anyhow::bail!("Too many unique merged DNA sequences");
+    for wave in ranges.chunks(threads) {
+        let chunks: Result<Vec<MergedChunk>> = wave
+            .par_iter()
+            .map(|&(start, end)| {
+                let mut local_index: crate::reference::fxhash::HashMap<String, u32> =
+                    Default::default();
+                let mut packed_by_shard: Vec<Vec<((u32, u32, u32), NodeIndex, u32)>> =
+                    (0..MERGED_SHARDS).map(|_| Vec::new()).collect();
+                let mut other_by_shard: Vec<Vec<(String, usize, NodeIndex, u32)>> =
+                    (0..MERGED_SHARDS).map(|_| Vec::new()).collect();
+                let mut reader = LineReader::open_range(gene_data_file, start, end)?;
+                while let Some(line) = reader.next_line() {
+                    let line = line?;
+                    let mut fields = [""; 7];
+                    let mut field_count = 0;
+                    for f in line.splitn(7, ',') {
+                        fields[field_count] = f;
+                        field_count += 1;
+                    }
+                    if field_count < 6 {
+                        anyhow::bail!("Invalid gene metadata in {}", gene_data_file);
+                    }
+                    let packed = crate::network::parse_packed_seq_id(fields[2]);
+                    let node = if let Some(key) = packed {
+                        packed_ref[(key.0 as usize) % MERGED_SHARDS]
+                            .get(&key)
+                            .copied()
+                    } else {
+                        other_ref.get(fields[2]).copied()
+                    };
+                    let Some(node) = node else {
+                        continue;
+                    };
+                    let seq = fields[5];
+                    let local_id = if let Some(&id) = local_index.get(seq) {
+                        id
+                    } else {
+                        let id = u32::try_from(local_index.len())
+                            .context("Too many unique merged DNA sequences")?;
+                        local_index.insert(seq.to_string(), id);
+                        id
+                    };
+                    if let Some(key) = packed {
+                        packed_by_shard[(key.0 as usize) % MERGED_SHARDS].push((key, node, local_id));
+                    } else {
+                        let member: usize = fields[2]
+                            .split('_')
+                            .next()
+                            .context("Missing member in sequence ID")?
+                            .parse()?;
+                        other_by_shard[member % MERGED_SHARDS].push((
+                            fields[2].to_string(),
+                            member,
+                            node,
+                            local_id,
+                        ));
+                    }
                 }
-                dna_index.insert(seq.clone(), id);
-                id
-            };
-            remap.push(id);
-        }
-        remaps.push(remap);
-    }
+                let mut pool = vec![String::new(); local_index.len()];
+                for (seq, id) in local_index {
+                    pool[id as usize] = seq;
+                }
+                Ok(MergedChunk {
+                    pool,
+                    packed_by_shard,
+                    other_by_shard,
+                })
+            })
+            .collect();
+        let mut chunks = chunks?;
 
-    // Merge duplicate checks, per-(member, node) deduplication, and per-member
-    // sorting in parallel across all 64 genome shards.
-    let shard_results: Result<Vec<(usize, usize, Vec<(usize, Vec<(NodeIndex, u32)>)>)>> =
-        (0..MERGED_SHARDS)
-            .into_par_iter()
-            .map(|s| {
-                let expected = packed_shards[s].len();
-                let mut seen_packed: crate::reference::fxhash::HashSet<(u32, u32, u32)> =
-                    crate::reference::fxhash::HashSet::with_capacity_and_hasher(
-                        expected,
-                        Default::default(),
-                    );
-                let mut seen_other: crate::reference::fxhash::HashSet<&str> = Default::default();
-                let mut entries: crate::reference::fxhash::HashMap<(usize, NodeIndex), u32> =
-                    crate::reference::fxhash::HashMap::with_capacity_and_hasher(
-                        expected,
-                        Default::default(),
-                    );
-                let mut found = 0usize;
-                let mut max_member = 0usize;
+        // Partition each chunk's local DNA pool into 64 hash shards and intern in parallel.
+        let mut chunk_lens = Vec::with_capacity(chunks.len());
+        let partitioned: Vec<Vec<Vec<(u32, String)>>> = chunks
+            .par_iter_mut()
+            .map(|chunk| {
+                let pool = std::mem::take(&mut chunk.pool);
+                let mut by_dna_shard: Vec<Vec<(u32, String)>> =
+                    (0..DNA_SHARDS).map(|_| Vec::new()).collect();
+                for (local_id, seq) in pool.into_iter().enumerate() {
+                    let h = dna_shard_of(&seq);
+                    by_dna_shard[h].push((local_id as u32, seq));
+                }
+                by_dna_shard
+            })
+            .collect();
+        for p in &partitioned {
+            chunk_lens.push(p.iter().map(Vec::len).sum::<usize>());
+        }
+        let shard_remaps: Result<Vec<Vec<(usize, u32, u32)>>> = dna_shards
+            .par_iter_mut()
+            .enumerate()
+            .map(|(h, shard)| {
+                let mut out = Vec::new();
+                for (chunk_idx, part) in partitioned.iter().enumerate() {
+                    for (local_id, seq) in &part[h] {
+                        let sid = if let Some(&id) = shard.get(seq.as_str()) {
+                            id
+                        } else {
+                            let id = u32::try_from(shard.len())
+                                .context("Too many unique merged DNA sequences")?;
+                            if id > DNA_MASK {
+                                anyhow::bail!("Too many unique merged DNA sequences");
+                            }
+                            shard.insert(seq.clone(), id);
+                            id
+                        };
+                        out.push((chunk_idx, *local_id, ((h as u32) << DNA_SHIFT) | sid));
+                    }
+                }
+                Ok(out)
+            })
+            .collect();
+        drop(partitioned);
+        let shard_remaps = shard_remaps?;
+        let mut remaps: Vec<Vec<u32>> = chunk_lens.into_iter().map(|n| vec![0u32; n]).collect();
+        for list in shard_remaps {
+            for (chunk_idx, local_id, encoded) in list {
+                remaps[chunk_idx][local_id as usize] = encoded;
+            }
+        }
+
+        let merge_res: Result<()> = shard_accs
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(s, acc)| {
                 for (chunk_idx, chunk) in chunks.iter().enumerate() {
                     let remap = &remaps[chunk_idx];
-                    for (packed, other_id, member, node, local_id) in &chunk.by_shard[s] {
-                        let is_new = if let Some(key) = packed {
-                            seen_packed.insert(*key)
-                        } else {
-                            seen_other.insert(other_id.as_deref().unwrap_or(""))
-                        };
-                        if !is_new {
+                    for &(key, node, local_id) in &chunk.packed_by_shard[s] {
+                        if !acc.seen_packed.insert(key) {
                             anyhow::bail!("Duplicate gene metadata for sequence in merged node");
                         }
-                        found += 1;
-                        if *member > max_member {
-                            max_member = *member;
+                        acc.found += 1;
+                        let member = key.0 as usize;
+                        if member > acc.max_member {
+                            acc.max_member = member;
                         }
-                        let key = (*member, *node);
-                        match entries.entry(key) {
+                        match acc.entries.entry((member, node)) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(remap[local_id as usize]);
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                *slot.get_mut() = u32::MAX;
+                            }
+                        }
+                    }
+                    for (other_id, member, node, local_id) in &chunk.other_by_shard[s] {
+                        if !acc.seen_other.insert(other_id.clone()) {
+                            anyhow::bail!("Duplicate gene metadata for sequence in merged node");
+                        }
+                        acc.found += 1;
+                        if *member > acc.max_member {
+                            acc.max_member = *member;
+                        }
+                        match acc.entries.entry((*member, *node)) {
                             std::collections::hash_map::Entry::Vacant(slot) => {
                                 slot.insert(remap[*local_id as usize]);
                             }
                             std::collections::hash_map::Entry::Occupied(mut slot) => {
-                                // Sentinel: resolve to graph[node].dna[max_len_id] below.
                                 *slot.get_mut() = u32::MAX;
                             }
                         }
                     }
                 }
-                let mut grouped: crate::reference::fxhash::HashMap<usize, Vec<(NodeIndex, u32)>> =
-                    Default::default();
-                for ((member, node), dna_id) in entries {
-                    grouped.entry(member).or_default().push((node, dna_id));
-                }
-                let mut out = Vec::with_capacity(grouped.len());
-                for (member, mut list) in grouped {
-                    list.sort_unstable_by_key(|(n, _)| n.index());
-                    list.shrink_to_fit();
-                    out.push((member, list));
-                }
-                Ok((found, max_member, out))
-            })
-            .collect();
-    let shard_results = shard_results?;
-    drop(chunks);
+                Ok(())
+            });
+        merge_res?;
+    }
+
     drop(packed_shards);
     drop(other_ids);
+
+    let shard_results: Vec<(usize, usize, Vec<(usize, Vec<(NodeIndex, u32)>)>)> = shard_accs
+        .into_par_iter()
+        .map(|acc| {
+            drop(acc.seen_packed);
+            drop(acc.seen_other);
+            let mut grouped: crate::reference::fxhash::HashMap<usize, Vec<(NodeIndex, u32)>> =
+                Default::default();
+            for ((member, node), dna_id) in acc.entries {
+                grouped.entry(member).or_default().push((node, dna_id));
+            }
+            let mut out = Vec::with_capacity(grouped.len());
+            for (member, mut list) in grouped {
+                list.sort_unstable_by_key(|(n, _)| n.index());
+                list.shrink_to_fit();
+                out.push((member, list));
+            }
+            (acc.found, acc.max_member, out)
+        })
+        .collect();
 
     let mut found_count = 0usize;
     let mut max_member = 0usize;
@@ -2236,27 +2636,58 @@ fn load_merged_sequences(
                         .dna
                         .get(graph[*node].max_len_id)
                         .context("Missing merged-node representative")?;
-                    let id = if let Some(&id) = dna_index.get(representative.as_str()) {
+                    let h = dna_shard_of(representative);
+                    let shard = &mut dna_shards[h];
+                    let sid = if let Some(&id) = shard.get(representative.as_str()) {
                         id
                     } else {
-                        let id = u32::try_from(dna_index.len())
+                        let id = u32::try_from(shard.len())
                             .context("Too many unique merged DNA sequences")?;
-                        if id == u32::MAX {
+                        if id > DNA_MASK {
                             anyhow::bail!("Too many unique merged DNA sequences");
                         }
-                        dna_index.insert(representative.clone(), id);
+                        shard.insert(representative.clone(), id);
                         id
                     };
-                    *dna_id = id;
+                    *dna_id = ((h as u32) << DNA_SHIFT) | sid;
                 }
             }
             by_member[member] = list;
         }
     }
 
-    let mut dna_pool = vec![String::new(); dna_index.len()];
-    for (seq, id) in dna_index {
-        dna_pool[id as usize] = seq;
+    let mut shard_offsets = [0u32; DNA_SHARDS];
+    let mut total_dna = 0usize;
+    for (h, shard) in dna_shards.iter().enumerate() {
+        shard_offsets[h] = u32::try_from(total_dna)
+            .context("Too many unique merged DNA sequences")?;
+        total_dna += shard.len();
+    }
+    if total_dna >= u32::MAX as usize {
+        anyhow::bail!("Too many unique merged DNA sequences");
+    }
+
+    by_member.par_iter_mut().for_each(|list| {
+        for (_, dna_id) in list {
+            let h = (*dna_id >> DNA_SHIFT) as usize;
+            let sid = *dna_id & DNA_MASK;
+            *dna_id = shard_offsets[h] + sid;
+        }
+    });
+
+    let shard_vecs: Vec<Vec<String>> = dna_shards
+        .into_par_iter()
+        .map(|shard| {
+            let mut v = vec![String::new(); shard.len()];
+            for (seq, id) in shard {
+                v[id as usize] = seq;
+            }
+            v
+        })
+        .collect();
+    let mut dna_pool = Vec::with_capacity(total_dna);
+    for mut v in shard_vecs {
+        dna_pool.append(&mut v);
     }
 
     Ok(MergedSequences {
@@ -2984,6 +3415,7 @@ mod tests {
                     prefix,
                     &cache.alignments,
                     &mut SearchScratch::default(),
+                    None,
                 )
             };
             assert_eq!(
@@ -3379,7 +3811,7 @@ mod tests {
             ("0_0_2".into(), "second".into()),
             ("1_0_1".into(), "third".into()),
         ]);
-        let searches = build_search_list(&graph, &ids)?;
+        let (searches, _) = build_search_list(&graph, &ids)?;
         assert_eq!(searches[&0].searches.len(), 1);
         assert_eq!(
             searches[&0].searches[0].anchors(&searches[&0].anchor_pool),
@@ -3453,6 +3885,7 @@ mod tests {
         let index = crate::family_index::FamilyIndex {
             centroid_to_index: HashMap::from([("1_0_1".into(), 0), ("0_0_1".into(), 1)]),
             close: vec![Default::default(); 2],
+            close_csr: None,
         };
         let mapping = HashMap::from([
             ("1_0_1".into(), "1_0_1".into()),

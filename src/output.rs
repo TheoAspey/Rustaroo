@@ -87,21 +87,49 @@ pub fn generate_roary_gene_presence_absence<M: StringLookup + Sync>(
     }
     rtab_file.write_all(b"\n")?;
 
-    // Pass 1: assign deterministic family names and fragment indices in graph
-    // node order and compute each row's exact non-empty isolate count without
-    // buffering the full presence/absence matrix in memory.
+    // Pass 1: traverse connected components in Panaroo order (components discovered
+    // in ascending creation_order, nodes within each component sorted by ascending
+    // creation_order, matching Python's `for c in nx.connected_components(G): for n in c:`).
+    let mut all_nodes: Vec<NodeIndex> = graph.node_identifiers().collect();
+    all_nodes.sort_unstable_by_key(|&n| (graph[n].creation_order, n.index()));
+    let node_bound = petgraph::visit::NodeIndexable::node_bound(graph);
+    let mut visited = vec![false; node_bound];
+    let mut queue = std::collections::VecDeque::new();
+    let mut ordered_nodes: Vec<(usize, usize, NodeIndex)> = Vec::with_capacity(all_nodes.len());
+    let mut comp_id = 0usize;
+    for &start in &all_nodes {
+        if visited[start.index()] {
+            continue;
+        }
+        comp_id += 1;
+        visited[start.index()] = true;
+        queue.push_back(start);
+        let mut comp = Vec::new();
+        while let Some(u) = queue.pop_front() {
+            comp.push(u);
+            for v in graph.neighbors(u) {
+                if !visited[v.index()] {
+                    visited[v.index()] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+        comp.sort_unstable_by_key(|&n| (graph[n].creation_order, n.index()));
+        for (pos, node_idx) in comp.into_iter().enumerate() {
+            ordered_nodes.push((comp_id, pos + 1, node_idx));
+        }
+    }
+
     let mut used_gene_names = HashSet::new();
     used_gene_names.insert("".to_string());
     let mut unique_id_count = 0usize;
-    let mut frag = 0usize;
     let mut family_names = HashMap::with_capacity(graph.node_count());
-    let mut order: Vec<(usize, usize, NodeIndex)> = Vec::with_capacity(graph.node_count());
+    let mut order: Vec<(usize, usize, usize, NodeIndex)> = Vec::with_capacity(graph.node_count());
     let mut seen_stamp = vec![0u32; isolates.len()];
     let mut stamp = 0u32;
     let mut seq_ids: Vec<&str> = Vec::new();
 
-    for node_idx in graph.node_identifiers() {
-        frag += 1;
+    for (frag, within_frag, node_idx) in ordered_nodes {
         let node = &graph[node_idx];
 
         let name = node
@@ -161,7 +189,7 @@ pub fn generate_roary_gene_presence_absence<M: StringLookup + Sync>(
             }
         }
 
-        order.push((entry_size, frag, node_idx));
+        order.push((entry_size, frag, within_frag, node_idx));
     }
     drop(seen_stamp);
 
@@ -187,7 +215,7 @@ pub fn generate_roary_gene_presence_absence<M: StringLookup + Sync>(
                 }
                 binary_cells.push(b'\n');
 
-                for &(_size, frag, node_idx) in rows {
+                for &(_size, frag, within_frag, node_idx) in rows {
                     let node = &graph[node_idx];
                     let gene_name = &family_names[&node_idx];
 
@@ -225,7 +253,7 @@ pub fn generate_roary_gene_presence_absence<M: StringLookup + Sync>(
 
                     let _ = write!(
                         roary_buf,
-                        "{},{},{},{},{},{:.2},{},1,,,,{},{},{:.1}",
+                        "{},{},{},{},{},{:.2},{},{},,,,{},{},{:.1}",
                         gene_name,
                         node.annotation,
                         node.description,
@@ -233,6 +261,7 @@ pub fn generate_roary_gene_presence_absence<M: StringLookup + Sync>(
                         node.seq_ids.len(),
                         avg_seqs,
                         frag,
+                        within_frag,
                         min_len,
                         max_len,
                         avg_len,

@@ -716,7 +716,7 @@ struct FamilyState {
     node_members: Vec<Box<[(usize, u32)]>>,
     member_centroid_ids: Vec<Box<[u32]>>,
     node_centroid_ids: Vec<Box<[u32]>>,
-    edge_degrees: Vec<EdgeDegreeMask>,
+    edge_degrees: Vec<std::sync::OnceLock<EdgeDegreeMask>>,
     bfs: BfsScratch,
     splits: SplitChecks,
     next_order: usize,
@@ -875,7 +875,8 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
     let mut node_members = vec![Box::<[(usize, u32)]>::default(); bound];
     let mut member_centroid_ids = vec![Box::<[u32]>::default(); bound];
     let mut node_centroid_ids = vec![Box::<[u32]>::default(); bound];
-    let mut edge_degrees = vec![EdgeDegreeMask::default(); bound];
+    let edge_degrees: Vec<std::sync::OnceLock<EdgeDegreeMask>> =
+        (0..bound).map(|_| std::sync::OnceLock::new()).collect();
     let mut masks = Vec::new();
     masks.resize_with(bound, MemberMask::default);
     {
@@ -884,14 +885,12 @@ pub fn collapse_families_indexed<C: CentroidLookup>(
             .par_iter_mut()
             .zip(&mut member_centroid_ids)
             .zip(&mut node_centroid_ids)
-            .zip(&mut edge_degrees)
             .zip(&mut masks)
             .enumerate()
-            .find_map_first(|(i, ((((slot, m_cids), n_cids), deg), mask))| {
+            .find_map_first(|(i, (((slot, m_cids), n_cids), mask))| {
                 let node = NodeIndex::new(i);
                 let weight = graph.node_weight(node)?;
                 *mask = MemberMask::new(&weight.members);
-                *deg = EdgeDegreeMask::from_graph(graph, node);
                 match node_centroid_ids_of(graph, node, index) {
                     Ok(ids) => *n_cids = ids,
                     Err(error) => return Some(error),
@@ -1461,7 +1460,7 @@ impl FamilyState {
                 self.node_centroid_ids[node.index()] = Box::default();
             }
             self.masks[node.index()] = MemberMask::default();
-            self.edge_degrees[node.index()] = EdgeDegreeMask::default();
+            self.edge_degrees[node.index()] = std::sync::OnceLock::new();
         }
         let merged = merge_node_in_creation_order(
             graph,
@@ -1489,22 +1488,17 @@ impl FamilyState {
                 .resize_with(new_len, Default::default);
             self.masks.resize_with(new_len, MemberMask::default);
             self.edge_degrees
-                .resize_with(new_len, EdgeDegreeMask::default);
+                .resize_with(new_len, std::sync::OnceLock::new);
         }
         self.node_members[merged.index()] = members.into_boxed_slice();
         self.member_centroid_ids[merged.index()] = member_cids.into_boxed_slice();
         self.node_centroid_ids[merged.index()] = merged_node_cids;
         self.masks[merged.index()] =
             merged_mask_two.unwrap_or_else(|| MemberMask::new(&graph[merged].members));
-        // Only `merged` and its immediate neighbors had their incident edges changed.
-        self.edge_degrees[merged.index()] = EdgeDegreeMask::from_graph(graph, merged);
-        let mut updated_neighbors: Vec<NodeIndex> = graph.neighbors(merged).collect();
-        updated_neighbors.sort_unstable();
-        updated_neighbors.dedup();
-        for nb in updated_neighbors {
-            if nb != merged {
-                self.edge_degrees[nb.index()] = EdgeDegreeMask::from_graph(graph, nb);
-            }
+        // Invalidate `merged` and its immediate neighbors lazily; only recomputed on split checks.
+        self.edge_degrees[merged.index()] = std::sync::OnceLock::new();
+        for nb in graph.neighbors(merged) {
+            self.edge_degrees[nb.index()] = std::sync::OnceLock::new();
         }
         self.links.merge(cluster, merged);
         self.bfs.invalidate_merge(graph, merged);
@@ -1530,8 +1524,10 @@ fn split_gene_merge_allowed_fast(
     ) {
         return false;
     }
-    let deg_a = &state.edge_degrees[first.index()];
-    let deg_b = &state.edge_degrees[second.index()];
+    let deg_a = state.edge_degrees[first.index()]
+        .get_or_init(|| EdgeDegreeMask::from_graph(graph, first));
+    let deg_b = state.edge_degrees[second.index()]
+        .get_or_init(|| EdgeDegreeMask::from_graph(graph, second));
     if deg_a.has_gt3 || deg_b.has_gt3 {
         return false;
     }
@@ -1762,7 +1758,7 @@ fn split_gene_merge_allowed(
         let b = member_span(&node_members[second.index()], member);
         for &(_, first_centroid) in a {
             for (_, second_centroid) in b {
-                if index.close[first_centroid].contains(second_centroid) {
+                if index.is_close(first_centroid, *second_centroid) {
                     return false;
                 }
             }
@@ -3919,7 +3915,7 @@ mod tests {
         let mut mapping = HashMap::new();
         let mut index = FamilyIndex {
             centroid_to_index: HashMap::new(),
-            close: vec![HashSet::new(); 6],
+            close_csr: None, close: vec![HashSet::new(); 6],
         };
         let mut nodes = Vec::new();
         for members in [vec![0, 1], vec![0, 2], vec![3], vec![4]] {
@@ -3970,7 +3966,7 @@ mod tests {
         }
         let mut index = FamilyIndex {
             centroid_to_index: HashMap::new(),
-            close: vec![HashSet::new(); 3],
+            close_csr: None, close: vec![HashSet::new(); 3],
         };
         let members: Vec<Box<[(usize, usize)]>> =
             vec![Box::new([(7, 0), (7, 2)]), Box::new([(7, 1)])];
@@ -4025,7 +4021,7 @@ mod tests {
         }
         let index = FamilyIndex {
             centroid_to_index: HashMap::new(),
-            close: Vec::new(),
+            close: Vec::new(), close_csr: None,
         };
         let members = vec![Box::<[(usize, usize)]>::default(); 6];
         let mut checks = SplitChecks::new(graph.node_bound());
@@ -4137,7 +4133,7 @@ mod tests {
         let mut mapping = HashMap::new();
         let index = FamilyIndex {
             centroid_to_index: HashMap::from([("x".into(), 0), ("y".into(), 1)]),
-            close: vec![HashSet::new(); 2],
+            close_csr: None, close: vec![HashSet::new(); 2],
         };
         // Both jobs see the same two pairs before the first hub contracts
         // them. The second contraction recycles a slot from the first pair.

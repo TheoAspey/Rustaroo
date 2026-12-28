@@ -349,6 +349,7 @@ pub fn generate_pan_genome_reference_with(
         }
     }
 
+    let t_ref0 = std::time::Instant::now();
     let LoadedMembers {
         mut members,
         mut dna_pool,
@@ -357,6 +358,8 @@ pub fn generate_pan_genome_reference_with(
     // Rustaroo's physical-locus tests require genomic order, not HashSet order.
     // (Stable sorts, as before; the parallel one gives the same order.)
     members.par_sort_by(|a, b| a.id.cmp(&b.id));
+    let t_sort1 = t_ref0.elapsed();
+    let t_loc0 = std::time::Instant::now();
 
     let mut sample_members = vec![Vec::<usize>::new(); input_files.len()];
     for (index, member) in members.iter().enumerate() {
@@ -463,6 +466,8 @@ pub fn generate_pan_genome_reference_with(
         return Err(err);
     }
 
+    let t_loc = t_loc0.elapsed();
+    let t_calls0 = std::time::Instant::now();
     let mut pools = Pools::default();
     // Remap interned DNA IDs in sorted member.id order so pool IDs match
     // first-appearance interning verbatim without hashing or cloning DNA.
@@ -501,6 +506,8 @@ pub fn generate_pan_genome_reference_with(
     drop(resolved_coords);
     crate::release_freed_memory();
 
+    let t_calls = t_calls0.elapsed();
+    let t_trans0 = std::time::Instant::now();
     let translated: Vec<Vec<u8>> = pools.dna.par_iter().map(|dna| translate(dna)).collect();
     let mut protein_pool = BytesPool::new();
     let mut dna_proteins = Vec::with_capacity(translated.len());
@@ -518,8 +525,14 @@ pub fn generate_pan_genome_reference_with(
     for (index, call) in calls.iter().enumerate() {
         groups.entry(call.cluster).or_default().push(index);
     }
+    let t_trans_sort = t_trans0.elapsed();
+    let t_others0 = std::time::Instant::now();
     let others = OtherGenes::new(cluster_reps(&groups, &calls, &pools));
+    let t_others = t_others0.elapsed();
+    let t_loci0 = std::time::Instant::now();
     let loci = membership_loci(&calls, &pools);
+    let t_loci = t_loci0.elapsed();
+    let t_sel0 = std::time::Instant::now();
     let selected: Vec<_> = (0..nodes.len())
         .into_par_iter()
         .map(|cluster| {
@@ -541,6 +554,8 @@ pub fn generate_pan_genome_reference_with(
         .map(|selected| selected.excluded_refound_short)
         .sum();
 
+    let t_sel = t_sel0.elapsed();
+    let t_write0 = std::time::Instant::now();
     let mut fasta = BufWriter::new(File::create(
         Path::new(output_dir).join("pan_genome_reference.fa"),
     )?);
@@ -588,6 +603,17 @@ pub fn generate_pan_genome_reference_with(
             &member_ids,
         )?;
     }
+    log::info!(
+        "Reference breakdown: sort_members {:.3}s, read_gff_locs {:.3}s, build_calls {:.3}s, trans_sort_grp {:.3}s, other_genes {:.3}s, loci {:.3}s, select {:.3}s, write {:.3}s",
+        t_sort1.as_secs_f64(),
+        t_loc.as_secs_f64(),
+        t_calls.as_secs_f64(),
+        t_trans_sort.as_secs_f64(),
+        t_others.as_secs_f64(),
+        t_loci.as_secs_f64(),
+        t_sel.as_secs_f64(),
+        t_write0.elapsed().as_secs_f64(),
+    );
     log::info!(
         "Reference selection: excluded {} distinct short refound candidates",
         excluded_refound_short
@@ -702,18 +728,23 @@ fn select(
     }
     let choice = choose_reference(&with_join, others, cluster, contig_lengths.len())
         .with_context(|| format!("No reference candidate for final family {cluster}"))?;
-    let exact_samples: HashSet<_> = indexes
+    let choice_dna_id = indexes
         .iter()
-        .filter_map(|&index| {
-            (pools.dna[calls[index].dna as usize] == choice.dna).then_some(calls[index].sample)
-        })
-        .collect();
-    let mut sources: Vec<_> = indexes
-        .iter()
-        .filter_map(|&index| {
-            (pools.dna[calls[index].dna as usize] == choice.dna).then(|| member_ids[index].clone())
-        })
-        .collect();
+        .map(|&index| calls[index].dna)
+        .find(|&dna_id| pools.dna[dna_id as usize] == choice.dna);
+    let mut exact_samples_vec: Vec<u32> = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
+    if let Some(target_dna) = choice_dna_id {
+        for &index in indexes {
+            if calls[index].dna == target_dna {
+                exact_samples_vec.push(calls[index].sample);
+                sources.push(member_ids[index].clone());
+            }
+        }
+        exact_samples_vec.sort_unstable();
+        exact_samples_vec.dedup();
+    }
+    let exact_samples = exact_samples_vec;
     if choice.selection == "joined_fragments" {
         for (dna, parts) in joined_models(indexes, calls, pools, locus_ids) {
             if dna == choice.dna {

@@ -1,7 +1,7 @@
 //! Read-only reference evidence helpers ported from Rustaroo.
 
 use super::align::{global_identity, terminal_identity_parts};
-use super::fxhash::{HashMap, HashSet};
+use super::fxhash::HashMap;
 use super::genetic_code::orf_status;
 use super::model::{Call, Pools};
 use super::reference::{join_fragments, Allele};
@@ -16,48 +16,70 @@ pub(super) fn alleles_of(
     contig_lengths: &[Vec<usize>],
     locus_ids: &[u32],
 ) -> Vec<Allele> {
-    // Two abutting pieces of one locus are a broken gene, not a shorter
-    // finished stop. Counting either piece would let the break define the
-    // reference and throw away the intact copy.
-    let mut parts_of_locus: HashMap<u32, u32> = HashMap::default();
-    for &index in indexes {
-        *parts_of_locus.entry(locus_ids[index]).or_default() += 1;
+    if indexes.is_empty() {
+        return Vec::new();
     }
-    let mut samples_for_dna: HashMap<u32, HashSet<u32>> = HashMap::default();
-    let mut finished_for_dna: HashMap<u32, HashSet<u32>> = HashMap::default();
-    let mut closed: HashMap<u32, bool> = HashMap::default();
+    // Count locus multiplicity via a sorted Vec instead of a HashMap.
+    let mut sorted_loci: Vec<u32> = indexes.iter().map(|&index| locus_ids[index]).collect();
+    sorted_loci.sort_unstable();
+    let mut multi_loci: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < sorted_loci.len() {
+        let mut j = i + 1;
+        while j < sorted_loci.len() && sorted_loci[j] == sorted_loci[i] {
+            j += 1;
+        }
+        if j - i > 1 {
+            multi_loci.push(sorted_loci[i]);
+        }
+        i = j;
+    }
+
+    // Collect (dna, sample, candidate_finished) and sort once — zero per-allele HashSets.
+    let mut rows: Vec<(u32, u32, bool)> = Vec::with_capacity(indexes.len());
     for &index in indexes {
         let call = &calls[index];
-        samples_for_dna
-            .entry(call.dna)
-            .or_default()
-            .insert(call.sample);
-        let closed = *closed.entry(call.dna).or_insert_with(|| {
-            let status = orf_status(&pools.dna[call.dna as usize]);
-            status.is_intact() && status.terminal_stop
-        });
-        let whole = parts_of_locus.get(&locus_ids[index]).copied().unwrap_or(0) == 1;
-        // One internal whole copy is enough for that sample to vouch for the
-        // end. A second copy parked on a contig break does not cancel it.
-        if closed && whole && !call.refound && !contig_clipped(call, contig_lengths) {
-            finished_for_dna
-                .entry(call.dna)
-                .or_default()
-                .insert(call.sample);
-        }
+        let whole = multi_loci.is_empty() || multi_loci.binary_search(&locus_ids[index]).is_err();
+        let cand_finished = whole && !call.refound && !contig_clipped(call, contig_lengths);
+        rows.push((call.dna, call.sample, cand_finished));
     }
-    let mut alleles: Vec<Allele> = samples_for_dna
-        .into_iter()
-        .map(|(dna, samples)| Allele {
+    rows.sort_unstable_by_key(|&(dna, sample, fin)| (dna, sample, !fin));
+
+    let mut alleles = Vec::new();
+    let mut pos = 0;
+    while pos < rows.len() {
+        let dna = rows[pos].0;
+        let mut end = pos + 1;
+        while end < rows.len() && rows[end].0 == dna {
+            end += 1;
+        }
+        let status = orf_status(&pools.dna[dna as usize]);
+        let is_closed = status.is_intact() && status.terminal_stop;
+        let mut count = 0u32;
+        let mut finished = 0u32;
+        let mut k = pos;
+        while k < end {
+            let sample = rows[k].1;
+            // Because we sorted by (dna, sample, !fin), the first entry for (dna, sample)
+            // has fin == true iff any copy in that sample is a finished candidate.
+            let sample_fin = rows[k].2;
+            count += 1;
+            if is_closed && sample_fin {
+                finished += 1;
+            }
+            k += 1;
+            while k < end && rows[k].1 == sample {
+                k += 1;
+            }
+        }
+        alleles.push(Allele {
             dna: pools.dna[dna as usize].clone(),
-            count: samples.len() as u32,
+            count,
             synthetic: false,
-            finished: finished_for_dna
-                .get(&dna)
-                .map(|samples| samples.len() as u32)
-                .unwrap_or(0),
-        })
-        .collect();
+            finished,
+        });
+        pos = end;
+    }
     alleles.sort_by(|a, b| b.count.cmp(&a.count).then(a.dna.cmp(&b.dna)));
     alleles
 }
@@ -102,20 +124,44 @@ pub(super) fn joined_models(
     pools: &Pools,
     locus_ids: &[u32],
 ) -> Vec<(String, Vec<usize>)> {
-    let mut by_locus: HashMap<(u32, u32, u32), Vec<usize>> = HashMap::default();
-    for &index in indexes {
-        let call = &calls[index];
-        by_locus
-            .entry((call.sample, call.contig, locus_ids[index]))
-            .or_default()
-            .push(index);
-    }
+    // `calls` is sorted by (sample, contig, start, end) and `indexes` is in
+    // ascending `calls` order, so same-(sample, contig) entries are contiguous.
     let mut joins = Vec::new();
-    for group in by_locus.values() {
-        if group.len() < 2 {
+    let mut pos = 0;
+    while pos < indexes.len() {
+        let first = &calls[indexes[pos]];
+        let key = (first.sample, first.contig);
+        let mut end = pos + 1;
+        while end < indexes.len() {
+            let c = &calls[indexes[end]];
+            if (c.sample, c.contig) != key {
+                break;
+            }
+            end += 1;
+        }
+        if end - pos < 2 {
+            pos = end;
             continue;
         }
-        let mut ordered = group.clone();
+        // Only when a (sample, contig) has >= 2 calls in this family do we group by locus_id.
+        let mut sub: Vec<(u32, usize)> = indexes[pos..end]
+            .iter()
+            .map(|&idx| (locus_ids[idx], idx))
+            .collect();
+        sub.sort_unstable();
+        let mut sp = 0;
+        while sp < sub.len() {
+            let lid = sub[sp].0;
+            let mut se = sp + 1;
+            while se < sub.len() && sub[se].0 == lid {
+                se += 1;
+            }
+            if se - sp < 2 {
+                sp = se;
+                continue;
+            }
+            let mut ordered: Vec<usize> = sub[sp..se].iter().map(|&(_, idx)| idx).collect();
+            sp = se;
         ordered.sort_by_key(|index| calls[*index].start);
         let strand = calls[ordered[0]].strand;
         if ordered.iter().any(|index| calls[*index].strand != strand) {
@@ -146,6 +192,8 @@ pub(super) fn joined_models(
         if let Some(joined) = join_fragments(&parts) {
             joins.push((joined, ordered));
         }
+        }
+        pos = end;
     }
     joins
 }

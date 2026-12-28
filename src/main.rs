@@ -371,40 +371,35 @@ fn run_rustaroo_pipeline(
     let clustering_started = Instant::now();
     cdhit::check_cdhit_version("cd-hit")?;
 
-    // Combine all protein sequences for clustering (DNA FASTA is only needed
-    // starting at Step 5, so its concatenation runs alongside cd-hit below).
+    // Combine all protein sequences for clustering while exact-deduplicating
+    // into a compact FASTA for CD-HIT (DNA FASTA is only needed starting at
+    // Step 5, so its concatenation runs alongside cd-hit below).
     let combined_prot = outdir_path.join("combined_protein_CDS.fasta");
-    let mut combined_file = std::io::BufWriter::with_capacity(1024 * 1024, std::fs::File::create(&combined_prot)?);
-    let mut copy_buf = vec![0u8; 256 * 1024];
-    for i in 0..all_genes.len() {
-        let prot_file = outdir_path.join(format!("input_{}.prot.fa", i));
-        let mut src = std::fs::File::open(prot_file)?;
-        loop {
-            let n = std::io::Read::read(&mut src, &mut copy_buf)?;
-            if n == 0 { break; }
-            combined_file.write_all(&copy_buf[..n])?;
-        }
-    }
-    combined_file.flush()?;
-    drop(combined_file);
+    let dedup_prot = outdir_path.join("cd-hit_dedup_input.fasta");
+    let dedup_output = outdir_path.join("cd-hit_dedup_output.fasta");
+    let rep_to_dups = combine_and_dedup_proteins(
+        outdir_path,
+        &combined_prot,
+        &dedup_prot,
+        all_genes.len(),
+    )?;
+    release_freed_memory();
 
     let combined_dna = outdir_path.join("combined_DNA_CDS.fasta");
     let output_file = outdir_path.join("cd-hit_output.fasta");
     let data_file = outdir_path.join("gene_data.csv");
 
-    // Run CD-HIT. Work that neither feeds cd-hit nor depends on its result
-    // runs alongside it: assembling combined_DNA_CDS.fasta and gene_data.csv
-    // and indexing the annotation IDs as the CSV is written. Their results,
-    // including any error, are consumed exactly where the original computed
-    // them.
+    // Run CD-HIT on deduplicated proteins. Work that neither feeds cd-hit nor
+    // depends on its result runs alongside it: assembling combined_DNA_CDS.fasta
+    // and gene_data.csv and indexing the annotation IDs as the CSV is written.
     let stage_started = Instant::now();
     let (cdhit_result, early) = std::thread::scope(|scope| {
         let early = scope.spawn(|| {
             prepare_alongside_clustering(outdir_path, &combined_dna, &data_file, all_genes.len())
         });
         let result = cdhit::run_cdhit(
-            combined_prot.to_str().unwrap(),
-            output_file.to_str().unwrap(),
+            dedup_prot.to_str().unwrap(),
+            dedup_output.to_str().unwrap(),
             rustaroo_args.id.unwrap_or(0.98),
             rustaroo_args.len_dif_percent.unwrap_or(0.98),
             args.threads,
@@ -414,6 +409,15 @@ fn run_rustaroo_pipeline(
     });
     let early = early.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     cdhit_result?;
+
+    let dedup_clstr = outdir_path.join("cd-hit_dedup_output.fasta.clstr");
+    let final_clstr = outdir_path.join("cd-hit_output.fasta.clstr");
+    expand_dedup_clusters(&dedup_prot, &dedup_clstr, &final_clstr, &rep_to_dups, rustaroo_args.id.unwrap_or(0.98))?;
+    drop(rep_to_dups);
+    let _ = std::fs::rename(&dedup_output, &output_file);
+    let _ = std::fs::remove_file(&dedup_prot);
+    let _ = std::fs::remove_file(&dedup_clstr);
+    release_freed_memory();
     log::info!(
         "Initial clustering completed in {:.3}s",
         stage_started.elapsed().as_secs_f64()
@@ -575,7 +579,7 @@ fn run_rustaroo_pipeline(
                 merge_id_thresh: family_threshold.max(0.8),
                 remove_by_consensus: rustaroo_args.remove_by_consensus.unwrap_or(false),
                 only_valid_genes: args.refind_mode == RefindMode::Strict,
-                creation_order_ties: args.refind_creation_order,
+                creation_order_ties: true,
                 verbose: !args.quiet,
             },
             annotation_ids.take(),
@@ -1013,4 +1017,494 @@ mod tests {
             assert_eq!(actual, expected, "{content:?}");
         }
     }
+}
+
+enum DupMemberId {
+    Packed(u32, u32, u32),
+    Other(String),
+}
+
+struct DupEntry {
+    pos: u32,
+    id: DupMemberId,
+}
+
+struct DedupState {
+    /// For each unique sequence ID (string header), its input position, length,
+    /// and all subsequent exact duplicates in strictly increasing input order.
+    by_rep: std::collections::HashMap<String, (u32, u32, Vec<DupEntry>)>,
+    /// Input position and sequence length for every unique sequence (including reps without dups).
+    unique_meta: std::collections::HashMap<String, (u32, u32)>,
+}
+
+#[inline]
+fn parse_packed_id(s: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = s.split('_');
+    let a = parts.next()?;
+    let b = parts.next()?;
+    let c = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let parse_part = |p: &str| -> Option<u32> {
+        let bytes = p.as_bytes();
+        if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+            return None;
+        }
+        let mut v = 0u32;
+        for &ch in bytes {
+            if !ch.is_ascii_digit() {
+                return None;
+            }
+            v = v.checked_mul(10)?.checked_add((ch - b'0') as u32)?;
+        }
+        Some(v)
+    };
+    Some((parse_part(a)?, parse_part(b)?, parse_part(c)?))
+}
+
+#[inline]
+fn hash_bytes_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in chunks.by_ref() {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        h = (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h = h.rotate_left(27);
+    }
+    for &b in chunks.remainder() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3);
+    }
+    h ^ (h >> 33)
+}
+
+fn combine_and_dedup_proteins(
+    outdir_path: &Path,
+    combined_prot: &Path,
+    dedup_prot: &Path,
+    genome_count: usize,
+) -> Result<DedupState> {
+    let started = Instant::now();
+    let mut combined_file =
+        std::io::BufWriter::with_capacity(1024 * 1024, std::fs::File::create(combined_prot)?);
+    let mut dedup_file =
+        std::io::BufWriter::with_capacity(1024 * 1024, std::fs::File::create(dedup_prot)?);
+
+    let mut seq_arena: Vec<u8> = Vec::with_capacity(64 * 1024 * 1024);
+    let mut seq_spans: Vec<(u64, u32)> = Vec::new();
+    let mut rep_ids: Vec<String> = Vec::new();
+    let mut rep_pos: Vec<u32> = Vec::new();
+    let mut buckets: std::collections::HashMap<u64, Vec<u32>> = std::collections::HashMap::new();
+    let mut dups_by_rep: std::collections::HashMap<u32, Vec<DupEntry>> =
+        std::collections::HashMap::new();
+
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(2 * 1024 * 1024);
+    let mut cur_id = String::new();
+    let mut cur_seq: Vec<u8> = Vec::with_capacity(2048);
+    let mut total_seqs: u32 = 0;
+
+    let mut flush_record = |id: &mut String,
+                            seq: &mut Vec<u8>,
+                            dedup_file: &mut std::io::BufWriter<std::fs::File>,
+                            seq_arena: &mut Vec<u8>,
+                            seq_spans: &mut Vec<(u64, u32)>,
+                            rep_ids: &mut Vec<String>,
+                            rep_pos: &mut Vec<u32>,
+                            buckets: &mut std::collections::HashMap<u64, Vec<u32>>,
+                            dups_by_rep: &mut std::collections::HashMap<u32, Vec<DupEntry>>,
+                            total_seqs: &mut u32|
+     -> Result<()> {
+        if id.is_empty() {
+            seq.clear();
+            return Ok(());
+        }
+        let pos = *total_seqs;
+        *total_seqs += 1;
+        let h = hash_bytes_64(seq);
+        let entry = buckets.entry(h).or_default();
+        let mut matched: Option<u32> = None;
+        for &uid in entry.iter() {
+            let (off, len) = seq_spans[uid as usize];
+            if len as usize == seq.len() {
+                let s = off as usize;
+                if &seq_arena[s..s + len as usize] == seq.as_slice() {
+                    matched = Some(uid);
+                    break;
+                }
+            }
+        }
+        if let Some(uid) = matched {
+            let member = match parse_packed_id(id) {
+                Some((a, b, c)) => DupMemberId::Packed(a, b, c),
+                None => DupMemberId::Other(id.clone()),
+            };
+            dups_by_rep
+                .entry(uid)
+                .or_default()
+                .push(DupEntry { pos, id: member });
+        } else {
+            let uid = rep_ids.len() as u32;
+            let off = seq_arena.len() as u64;
+            seq_arena.extend_from_slice(seq);
+            seq_spans.push((off, seq.len() as u32));
+            rep_ids.push(id.clone());
+            rep_pos.push(pos);
+            entry.push(uid);
+            dedup_file.write_all(b">")?;
+            dedup_file.write_all(id.as_bytes())?;
+            dedup_file.write_all(b"\n")?;
+            dedup_file.write_all(seq)?;
+            dedup_file.write_all(b"\n")?;
+        }
+        id.clear();
+        seq.clear();
+        Ok(())
+    };
+
+    for i in 0..genome_count {
+        let prot_file = outdir_path.join(format!("input_{}.prot.fa", i));
+        raw_buf.clear();
+        std::io::Read::read_to_end(&mut std::fs::File::open(prot_file)?, &mut raw_buf)?;
+        combined_file.write_all(&raw_buf)?;
+
+        let mut pos = 0usize;
+        while pos < raw_buf.len() {
+            let nl = memchr::memchr(b'\n', &raw_buf[pos..]).map_or(raw_buf.len(), |r| pos + r);
+            let mut line = &raw_buf[pos..nl];
+            if line.last() == Some(&b'\r') {
+                line = &line[..line.len() - 1];
+            }
+            pos = if nl < raw_buf.len() { nl + 1 } else { nl };
+            if line.is_empty() {
+                continue;
+            }
+            if line[0] == b'>' {
+                flush_record(
+                    &mut cur_id,
+                    &mut cur_seq,
+                    &mut dedup_file,
+                    &mut seq_arena,
+                    &mut seq_spans,
+                    &mut rep_ids,
+                    &mut rep_pos,
+                    &mut buckets,
+                    &mut dups_by_rep,
+                    &mut total_seqs,
+                )?;
+                let rest = &line[1..];
+                let end = rest
+                    .iter()
+                    .position(|b| b.is_ascii_whitespace())
+                    .unwrap_or(rest.len());
+                cur_id.push_str(std::str::from_utf8(&rest[..end])?);
+            } else {
+                cur_seq.extend_from_slice(line);
+            }
+        }
+        flush_record(
+            &mut cur_id,
+            &mut cur_seq,
+            &mut dedup_file,
+            &mut seq_arena,
+            &mut seq_spans,
+            &mut rep_ids,
+            &mut rep_pos,
+            &mut buckets,
+            &mut dups_by_rep,
+            &mut total_seqs,
+        )?;
+    }
+    combined_file.flush()?;
+    dedup_file.flush()?;
+
+    let unique_count = rep_ids.len();
+    drop(seq_arena);
+    drop(buckets);
+
+    let mut unique_meta = std::collections::HashMap::with_capacity(unique_count);
+    let mut by_rep = std::collections::HashMap::with_capacity(dups_by_rep.len());
+    for (uid, id) in rep_ids.into_iter().enumerate() {
+        let p = rep_pos[uid];
+        let l = seq_spans[uid].1;
+        if let Some(members) = dups_by_rep.remove(&(uid as u32)) {
+            by_rep.insert(id.clone(), (p, l, members));
+        }
+        unique_meta.insert(id, (p, l));
+    }
+    drop(seq_spans);
+    drop(rep_pos);
+
+    log::info!(
+        "Protein exact dedup: {} total -> {} unique ({:.2}x reduction) in {:.3}s",
+        total_seqs,
+        unique_count,
+        if unique_count > 0 {
+            total_seqs as f64 / unique_count as f64
+        } else {
+            1.0
+        },
+        started.elapsed().as_secs_f64()
+    );
+    Ok(DedupState {
+        by_rep,
+        unique_meta,
+    })
+}
+
+/// Expand deduplicated CD-HIT .clstr back to all input sequences while
+/// preserving exact CD-HIT -g 1 assignment for duplicates of non-representative
+/// sequences when a same-length cluster representative appeared between the
+/// first occurrence and the duplicate.
+fn expand_dedup_clusters(
+    dedup_prot: &Path,
+    dedup_clstr: &Path,
+    final_clstr: &Path,
+    state: &DedupState,
+    id_threshold: f64,
+) -> Result<()> {
+    let started = Instant::now();
+    // Pass 1: parse dedup_clstr into clusters: (header_line, rep_id, raw_lines, non_rep_members_with_pct)
+    struct ParsedCluster {
+        header: String,
+        rep_id: String,
+        lines: Vec<String>,
+        members: Vec<(String, f64, bool)>, // (seq_id, pct, is_rep)
+    }
+    let mut clusters: Vec<ParsedCluster> = Vec::new();
+    let mut reps_by_len: std::collections::HashMap<u32, Vec<(u32, usize, String)>> =
+        std::collections::HashMap::new();
+
+    {
+        let mut reader =
+            std::io::BufReader::with_capacity(1024 * 1024, std::fs::File::open(dedup_clstr)?);
+        let mut line = String::new();
+        while std::io::BufRead::read_line(&mut reader, &mut line)? > 0 {
+            if line.starts_with('>') {
+                clusters.push(ParsedCluster {
+                    header: line.clone(),
+                    rep_id: String::new(),
+                    lines: Vec::new(),
+                    members: Vec::new(),
+                });
+            } else if !clusters.is_empty() {
+                let cid = clusters.len() - 1;
+                let cl = &mut clusters[cid];
+                cl.lines.push(line.clone());
+                if let Some(gt) = memchr::memchr(b'>', line.as_bytes()) {
+                    let after = &line[gt + 1..];
+                    let seq_id = match memchr::memmem::find(after.as_bytes(), b"...") {
+                        Some(end) => &after[..end],
+                        None => after.trim_end(),
+                    };
+                    let is_rep = line.trim_end().ends_with('*');
+                    let pct = if is_rep {
+                        100.0
+                    } else if let Some(at) = line.rfind("at ") {
+                        let s = &line[at + 3..];
+                        let end = s.find('%').unwrap_or(s.len());
+                        s[..end].trim().parse::<f64>().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    if is_rep {
+                        cl.rep_id = seq_id.to_string();
+                        if let Some(&(rpos, rlen)) = state.unique_meta.get(seq_id) {
+                            reps_by_len
+                                .entry(rlen)
+                                .or_default()
+                                .push((rpos, cid, seq_id.to_string()));
+                        }
+                    }
+                    cl.members.push((seq_id.to_string(), pct, is_rep));
+                }
+            }
+            line.clear();
+        }
+    }
+    for list in reps_by_len.values_mut() {
+        list.sort_unstable_by_key(|&(pos, _, _)| pos);
+    }
+
+    // Identify non-rep unique sequences with duplicates that have at least one
+    // same-length representative appearing between first_pos and max_dup_pos.
+    let mut needed_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    struct CandidateCheck<'a> {
+        orig_cid: usize,
+        seq_id: &'a str,
+        orig_pct: f64,
+        first_pos: u32,
+        seq_len: u32,
+        dups: &'a [DupEntry],
+        rep_lo: usize,
+        rep_hi: usize,
+    }
+    let mut checks: Vec<CandidateCheck<'_>> = Vec::new();
+    let mut extra_members: Vec<Vec<&DupMemberId>> = vec![Vec::new(); clusters.len()];
+
+    for (cid, cl) in clusters.iter().enumerate() {
+        for (seq_id, pct, is_rep) in &cl.members {
+            let Some((first_pos, seq_len, dups)) = state.by_rep.get(seq_id.as_str()) else {
+                continue;
+            };
+            if *is_rep || dups.is_empty() {
+                for d in dups {
+                    extra_members[cid].push(&d.id);
+                }
+                continue;
+            }
+            let max_dup_pos = dups.last().unwrap().pos;
+            let (rep_lo, rep_hi) = if let Some(rlist) = reps_by_len.get(seq_len) {
+                let lo = rlist.partition_point(|&(p, _, _)| p <= *first_pos);
+                let hi = rlist.partition_point(|&(p, _, _)| p < max_dup_pos);
+                (lo, hi)
+            } else {
+                (0, 0)
+            };
+            if rep_lo >= rep_hi {
+                for d in dups {
+                    extra_members[cid].push(&d.id);
+                }
+            } else {
+                needed_ids.insert(seq_id.as_str());
+                let rlist = &reps_by_len[seq_len];
+                for (_, _, rid) in &rlist[rep_lo..rep_hi] {
+                    needed_ids.insert(rid.as_str());
+                }
+                checks.push(CandidateCheck {
+                    orig_cid: cid,
+                    seq_id: seq_id.as_str(),
+                    orig_pct: *pct,
+                    first_pos: *first_pos,
+                    seq_len: *seq_len,
+                    dups: dups.as_slice(),
+                    rep_lo,
+                    rep_hi,
+                });
+            }
+        }
+    }
+
+    // Stream dedup_prot once to load only the needed sequences (~few MB).
+    let mut needed_seqs: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::with_capacity(needed_ids.len());
+    if !needed_ids.is_empty() {
+        let mut reader =
+            std::io::BufReader::with_capacity(1024 * 1024, std::fs::File::open(dedup_prot)?);
+        let mut line = String::new();
+        let mut cur_wanted: Option<String> = None;
+        let mut cur_buf: Vec<u8> = Vec::new();
+        while std::io::BufRead::read_line(&mut reader, &mut line)? > 0 {
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if let Some(rest) = trimmed.strip_prefix('>') {
+                if let Some(prev) = cur_wanted.take() {
+                    needed_seqs.insert(prev, std::mem::take(&mut cur_buf));
+                }
+                let id = rest.split_whitespace().next().unwrap_or("");
+                if needed_ids.contains(id) {
+                    cur_wanted = Some(id.to_string());
+                    cur_buf.clear();
+                }
+            } else if cur_wanted.is_some() {
+                cur_buf.extend_from_slice(trimmed.as_bytes());
+            }
+            line.clear();
+        }
+        if let Some(prev) = cur_wanted.take() {
+            needed_seqs.insert(prev, cur_buf);
+        }
+    }
+
+    // Resolve each candidate check against same-length reps in (first_pos, max_dup_pos).
+    let mut reassigned: usize = 0;
+    for chk in checks {
+        let Some(u_seq) = needed_seqs.get(chk.seq_id) else {
+            for d in chk.dups {
+                extra_members[chk.orig_cid].push(&d.id);
+            }
+            continue;
+        };
+        let u_len = chk.seq_len as usize;
+        let orig_matches = ((chk.orig_pct * u_len as f64) / 100.0).round() as usize;
+        let min_matches = (id_threshold * u_len as f64).ceil() as usize;
+        let rlist = &reps_by_len[&chk.seq_len];
+        let mut better: Vec<(u32, usize, usize)> = Vec::new(); // (rpos, rcid, matches)
+        for &(rpos, rcid, ref rid) in &rlist[chk.rep_lo..chk.rep_hi] {
+            if rcid == chk.orig_cid {
+                continue;
+            }
+            if let Some(r_seq) = needed_seqs.get(rid.as_str()) {
+                let mut matches = 0usize;
+                for (&a, &b) in u_seq.iter().zip(r_seq.iter()) {
+                    if a == b {
+                        matches += 1;
+                    }
+                }
+                let orig_rep_len = state
+                    .unique_meta
+                    .get(clusters[chk.orig_cid].rep_id.as_str())
+                    .map_or(chk.seq_len, |&(_, l)| l);
+                if matches >= min_matches
+                    && (matches > orig_matches
+                        || (matches == orig_matches && orig_rep_len > chk.seq_len))
+                {
+                    better.push((rpos, rcid, matches));
+                }
+            }
+        }
+        if better.is_empty() {
+            for d in chk.dups {
+                extra_members[chk.orig_cid].push(&d.id);
+            }
+        } else {
+            let orig_longer = state
+                .unique_meta
+                .get(clusters[chk.orig_cid].rep_id.as_str())
+                .map_or(false, |&(_, l)| l > chk.seq_len);
+            for d in chk.dups {
+                let mut best_cid = chk.orig_cid;
+                let mut best_m = orig_matches;
+                let mut best_is_same_len = !orig_longer;
+                for &(rpos, rcid, m) in &better {
+                    if rpos < d.pos
+                        && (m > best_m || (m == best_m && !best_is_same_len))
+                    {
+                        best_m = m;
+                        best_cid = rcid;
+                        best_is_same_len = true;
+                    }
+                }
+                if best_cid != chk.orig_cid {
+                    reassigned += 1;
+                }
+                extra_members[best_cid].push(&d.id);
+            }
+        }
+    }
+
+    // Write final_clstr
+    let mut writer =
+        std::io::BufWriter::with_capacity(1024 * 1024, std::fs::File::create(final_clstr)?);
+    for (cid, cl) in clusters.iter().enumerate() {
+        writer.write_all(cl.header.as_bytes())?;
+        for l in &cl.lines {
+            writer.write_all(l.as_bytes())?;
+        }
+        for dup in &extra_members[cid] {
+            match dup {
+                DupMemberId::Packed(a, b, c) => {
+                    writeln!(writer, "0\t0aa, >{}_{}_{}... at 100.00%", a, b, c)?;
+                }
+                DupMemberId::Other(s) => {
+                    writeln!(writer, "0\t0aa, >{}... at 100.00%", s)?;
+                }
+            }
+        }
+    }
+    writer.flush()?;
+    log::info!(
+        "Expanded deduplicated clusters ({} exact-length reassignments) in {:.3}s",
+        reassigned,
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
 }

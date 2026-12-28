@@ -294,8 +294,13 @@ fn build_network(
     all_dna: bool,
     defer_copies: bool,
 ) -> Result<CompactNetworkParts> {
+    let t0 = std::time::Instant::now();
     let (seq_to_cluster, cluster_centroids, paralogs) = parse_cluster_file(cluster_file)?;
+    let t_clstr = t0.elapsed();
+    let t1 = std::time::Instant::now();
     let cluster_data = load_cluster_data(data_file, &cluster_centroids, &seq_to_cluster)?;
+    let t_data = t1.elapsed();
+    let t2 = std::time::Instant::now();
 
     let mut builder = GraphBuilder::new(
         &seq_to_cluster,
@@ -306,81 +311,148 @@ fn build_network(
     )?;
     builder.defer_copies = defer_copies;
     {
-        use std::io::Read;
-        let mut file = File::open(prot_seq_file)?;
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut carry = Vec::new();
-        let mut at_line_start = true;
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                if !carry.is_empty() {
-                    if let Some(rest) = carry.strip_prefix(b">") {
-                        let end = rest
-                            .iter()
-                            .position(|b| b.is_ascii_whitespace())
-                            .unwrap_or(rest.len());
-                        let id = std::str::from_utf8(&rest[..end])?;
-                        builder.push_seq_id(id)?;
+        use std::io::{Read, Seek, SeekFrom};
+        let ranges = crate::line_reader::line_chunks(
+            prot_seq_file,
+            0,
+            rayon::current_num_threads().max(1),
+        )?;
+        let seq_to_cluster_ref = &seq_to_cluster;
+        let cluster_to_cidx_ref = &builder.cluster_to_centroid_idx;
+        struct ResolvedEntry {
+            packed: Option<(u32, u32, u32)>,
+            seq_id: String,
+            cluster: u32,
+            centroid_idx: u32,
+        }
+        let chunks: Result<Vec<Vec<ResolvedEntry>>> = ranges
+            .into_par_iter()
+            .map(|(start, end)| -> Result<Vec<ResolvedEntry>> {
+                let mut file = File::open(prot_seq_file)?;
+                file.seek(SeekFrom::Start(start))?;
+                let mut remaining = (end - start) as usize;
+                let mut buf = vec![0u8; 256 * 1024];
+                let mut carry = Vec::new();
+                let mut at_line_start = true;
+                let mut out = Vec::new();
+                let mut handle_id = |id: &str| {
+                    let packed = parse_packed_seq_id(id);
+                    let cluster = match packed {
+                        Some(key) => match seq_to_cluster_ref.packed.get(&key) {
+                            Some(&c) => c as usize,
+                            None => return,
+                        },
+                        None => match seq_to_cluster_ref.other.get(id) {
+                            Some(&c) => c,
+                            None => return,
+                        },
+                    };
+                    if cluster >= cluster_to_cidx_ref.len() {
+                        return;
                     }
-                }
-                break;
-            }
-            let chunk = &buf[..n];
-            let mut pos = 0usize;
-            if !carry.is_empty() {
-                if let Some(nl) = memchr::memchr(b'\n', chunk) {
-                    carry.extend_from_slice(&chunk[..nl]);
-                    if let Some(rest) = carry.strip_prefix(b">") {
-                        let end = rest
-                            .iter()
-                            .position(|b| b.is_ascii_whitespace())
-                            .unwrap_or(rest.len());
-                        let id = std::str::from_utf8(&rest[..end])?;
-                        builder.push_seq_id(id)?;
+                    let centroid_idx = cluster_to_cidx_ref[cluster];
+                    if centroid_idx == u32::MAX {
+                        return;
                     }
-                    carry.clear();
-                    pos = nl + 1;
-                    at_line_start = true;
-                } else {
-                    carry.extend_from_slice(chunk);
-                    continue;
-                }
-            }
-            while pos < n {
-                if at_line_start && chunk[pos] == b'>' {
-                    if let Some(rel_nl) = memchr::memchr(b'\n', &chunk[pos..]) {
-                        let header = &chunk[pos + 1..pos + rel_nl];
-                        let end = header
-                            .iter()
-                            .position(|b| b.is_ascii_whitespace())
-                            .unwrap_or(header.len());
-                        let id = std::str::from_utf8(&header[..end])?;
-                        builder.push_seq_id(id)?;
-                        pos += rel_nl + 1;
-                        at_line_start = true;
-                    } else {
-                        carry.extend_from_slice(&chunk[pos..]);
-                        at_line_start = false;
+                    out.push(ResolvedEntry {
+                        packed,
+                        seq_id: id.to_string(),
+                        cluster: cluster as u32,
+                        centroid_idx,
+                    });
+                };
+                while remaining > 0 {
+                    let to_read = remaining.min(buf.len());
+                    let n = file.read(&mut buf[..to_read])?;
+                    if n == 0 {
                         break;
                     }
-                } else if let Some(rel_gt) = memchr::memchr(b'>', &chunk[pos..]) {
-                    let gt = pos + rel_gt;
-                    if gt > 0 && chunk[gt - 1] == b'\n' {
-                        pos = gt;
-                        at_line_start = true;
-                    } else {
-                        pos = gt + 1;
-                        at_line_start = false;
+                    remaining -= n;
+                    let chunk = &buf[..n];
+                    let mut pos = 0usize;
+                    if !carry.is_empty() {
+                        if let Some(nl) = memchr::memchr(b'\n', chunk) {
+                            carry.extend_from_slice(&chunk[..nl]);
+                            if let Some(rest) = carry.strip_prefix(b">") {
+                                let e = rest
+                                    .iter()
+                                    .position(|b| b.is_ascii_whitespace())
+                                    .unwrap_or(rest.len());
+                                let id = std::str::from_utf8(&rest[..e])?;
+                                handle_id(id);
+                            }
+                            carry.clear();
+                            pos = nl + 1;
+                            at_line_start = true;
+                        } else {
+                            carry.extend_from_slice(chunk);
+                            continue;
+                        }
                     }
-                } else {
-                    at_line_start = chunk[n - 1] == b'\n';
-                    break;
+                    while pos < n {
+                        if at_line_start && chunk[pos] == b'>' {
+                            if let Some(rel_nl) = memchr::memchr(b'\n', &chunk[pos..]) {
+                                let header = &chunk[pos + 1..pos + rel_nl];
+                                let e = header
+                                    .iter()
+                                    .position(|b| b.is_ascii_whitespace())
+                                    .unwrap_or(header.len());
+                                let id = std::str::from_utf8(&header[..e])?;
+                                handle_id(id);
+                                pos += rel_nl + 1;
+                                at_line_start = true;
+                            } else {
+                                carry.extend_from_slice(&chunk[pos..]);
+                                at_line_start = false;
+                                break;
+                            }
+                        } else if let Some(rel_gt) = memchr::memchr(b'>', &chunk[pos..]) {
+                            let gt = pos + rel_gt;
+                            if gt > 0 && chunk[gt - 1] == b'\n' {
+                                pos = gt;
+                                at_line_start = true;
+                            } else {
+                                pos = gt + 1;
+                                at_line_start = false;
+                            }
+                        } else {
+                            at_line_start = chunk[n - 1] == b'\n';
+                            break;
+                        }
+                    }
                 }
+                if !carry.is_empty() {
+                    if let Some(rest) = carry.strip_prefix(b">") {
+                        let e = rest
+                            .iter()
+                            .position(|b| b.is_ascii_whitespace())
+                            .unwrap_or(rest.len());
+                        let id = std::str::from_utf8(&rest[..e])?;
+                        handle_id(id);
+                    }
+                }
+                Ok(out)
+            })
+            .collect();
+        for chunk in chunks? {
+            for entry in chunk {
+                builder.push_resolved(
+                    entry.packed,
+                    entry.seq_id,
+                    entry.cluster as usize,
+                    entry.centroid_idx,
+                )?;
             }
         }
     }
-    Ok(builder.finish())
+    let parts = builder.finish();
+    log::info!(
+        "Initial network breakdown: parse_clstr {:.3}s, load_cluster_data {:.3}s, build_graph {:.3}s",
+        t_clstr.as_secs_f64(),
+        t_data.as_secs_f64(),
+        t2.elapsed().as_secs_f64()
+    );
+    Ok(parts)
 }
 
 /// `generate_network`, with the protein-file sequence IDs supplied by the
@@ -646,6 +718,9 @@ struct GraphBuilder<'a> {
     node_map: HashMap<usize, NodeIndex>,
     node_map_dense: Vec<NodeIndex>,
     edge_index: crate::reference::fxhash::HashMap<(NodeIndex, NodeIndex), EdgeIndex>,
+    node_members_acc: Vec<Vec<usize>>,
+    node_seq_ids_acc: Vec<Vec<String>>,
+    edge_members_acc: Vec<Vec<usize>>,
     prev: Option<NodeIndex>,
     previous_location: Option<(usize, usize)>,
     next_paralog_id: usize,
@@ -713,6 +788,9 @@ impl<'a> GraphBuilder<'a> {
                 cluster_centroids.len() * 2,
                 Default::default(),
             ),
+            node_members_acc: Vec::with_capacity(cluster_centroids.len()),
+            node_seq_ids_acc: Vec::with_capacity(cluster_centroids.len()),
+            edge_members_acc: Vec::with_capacity(cluster_centroids.len() * 2),
             prev: None,
             previous_location: None,
             next_paralog_id,
@@ -731,7 +809,6 @@ impl<'a> GraphBuilder<'a> {
                 None => return Ok(()),
             },
         };
-
         let centroid_idx = if current_cluster < self.cluster_to_centroid_idx.len() {
             let idx = self.cluster_to_centroid_idx[current_cluster];
             if idx == u32::MAX {
@@ -741,6 +818,42 @@ impl<'a> GraphBuilder<'a> {
         } else {
             return Ok(());
         };
+        self.push_resolved(packed, seq_id.to_string(), current_cluster, centroid_idx)
+    }
+
+    #[inline]
+    fn push_node_member(&mut self, node_idx: NodeIndex, genome_id: usize, seq_id: String) {
+        let i = node_idx.index();
+        if i >= self.node_members_acc.len() {
+            self.node_members_acc.resize_with(i + 1, Vec::new);
+            self.node_seq_ids_acc.resize_with(i + 1, Vec::new);
+        }
+        let m = &mut self.node_members_acc[i];
+        if m.last() != Some(&genome_id) {
+            m.push(genome_id);
+        }
+        self.node_seq_ids_acc[i].push(seq_id);
+    }
+
+    #[inline]
+    fn push_edge_member(&mut self, edge_idx: EdgeIndex, genome_id: usize) {
+        let i = edge_idx.index();
+        if i >= self.edge_members_acc.len() {
+            self.edge_members_acc.resize_with(i + 1, Vec::new);
+        }
+        let m = &mut self.edge_members_acc[i];
+        if m.last() != Some(&genome_id) {
+            m.push(genome_id);
+        }
+    }
+
+    fn push_resolved(
+        &mut self,
+        packed: Option<(u32, u32, u32)>,
+        seq_id: String,
+        current_cluster: usize,
+        centroid_idx: u32,
+    ) -> Result<()> {
         let centroid = &self.seqid_to_centroid.centroids[centroid_idx as usize];
 
         if let Some(key) = packed {
@@ -748,7 +861,7 @@ impl<'a> GraphBuilder<'a> {
         } else {
             self.seqid_to_centroid
                 .other
-                .insert(seq_id.to_string(), centroid_idx);
+                .insert(seq_id.clone(), centroid_idx);
         }
 
         let (genome_id, scaffold) = if let Some((g, s, _)) = packed {
@@ -779,9 +892,8 @@ impl<'a> GraphBuilder<'a> {
                 // Existing non-paralog node
                 let node_idx = existing_node;
                 self.graph[node_idx].size += 1;
-                self.graph[node_idx].members.insert(genome_id);
-                self.graph[node_idx].seq_ids.insert(seq_id.to_string());
                 self.graph[node_idx].has_end = true;
+                self.push_node_member(node_idx, genome_id, seq_id);
                 if let Some(data) = self.cluster_data_dense[current_cluster] {
                     self.graph[node_idx].lengths.push(data.dna_sequence.len());
                     if self.all_dna {
@@ -798,7 +910,7 @@ impl<'a> GraphBuilder<'a> {
                     self.cluster_centroids,
                     self.cluster_data,
                     genome_id,
-                    seq_id,
+                    &seq_id,
                     is_paralog,
                     true,
                     self.defer_copies && is_paralog && self.centroid_context.contains_key(centroid),
@@ -826,7 +938,7 @@ impl<'a> GraphBuilder<'a> {
                     self.cluster_centroids,
                     self.cluster_data,
                     genome_id,
-                    seq_id,
+                    &seq_id,
                     true,
                     false,
                     self.defer_copies && self.centroid_context.contains_key(centroid),
@@ -860,7 +972,7 @@ impl<'a> GraphBuilder<'a> {
                     self.cluster_centroids,
                     self.cluster_data,
                     genome_id,
-                    seq_id,
+                    &seq_id,
                     false,
                     false,
                     false,
@@ -883,8 +995,7 @@ impl<'a> GraphBuilder<'a> {
             } else {
                 let node_idx = existing_node;
                 self.graph[node_idx].size += 1;
-                self.graph[node_idx].members.insert(genome_id);
-                self.graph[node_idx].seq_ids.insert(seq_id.to_string());
+                self.push_node_member(node_idx, genome_id, seq_id);
 
                 if let Some(data) = self.cluster_data_dense[current_cluster] {
                     self.graph[node_idx].lengths.push(data.dna_sequence.len());
@@ -896,7 +1007,7 @@ impl<'a> GraphBuilder<'a> {
                 if let Some(p) = self.prev {
                     if let Some(edge_idx) = indexed_edge(&self.edge_index, p, node_idx) {
                         self.graph[edge_idx].size += 1;
-                        self.graph[edge_idx].members.insert(genome_id);
+                        self.push_edge_member(edge_idx, genome_id);
                     } else {
                         let edge = GeneEdge {
                             size: 1,
@@ -919,6 +1030,63 @@ impl<'a> GraphBuilder<'a> {
     fn finish(mut self) -> CompactNetworkParts {
         if let Some(p) = self.prev {
             self.graph[p].has_end = true;
+        }
+        let node_sets: Vec<(usize, BTreeSet<usize>, HashSet<String>)> = self
+            .node_members_acc
+            .into_par_iter()
+            .zip(self.node_seq_ids_acc.into_par_iter())
+            .enumerate()
+            .filter_map(|(i, (mut m, s))| {
+                if m.is_empty() && s.is_empty() {
+                    return None;
+                }
+                m.sort_unstable();
+                m.dedup();
+                let mut hs = HashSet::with_capacity(s.len() + 1);
+                hs.extend(s);
+                Some((
+                    i,
+                    m.into_iter().collect::<BTreeSet<_>>(),
+                    hs,
+                ))
+            })
+            .collect();
+        for (i, mut m, mut s) in node_sets {
+            let w = &mut self.graph[NodeIndex::new(i)];
+            if !w.members.is_empty() {
+                for &x in &w.members {
+                    m.insert(x);
+                }
+            }
+            w.members = m;
+            if !w.seq_ids.is_empty() {
+                for x in std::mem::take(&mut w.seq_ids) {
+                    s.insert(x);
+                }
+            }
+            w.seq_ids = s;
+        }
+        let edge_sets: Vec<(usize, BTreeSet<usize>)> = self
+            .edge_members_acc
+            .into_par_iter()
+            .enumerate()
+            .filter_map(|(i, mut m)| {
+                if m.is_empty() {
+                    return None;
+                }
+                m.sort_unstable();
+                m.dedup();
+                Some((i, m.into_iter().collect::<BTreeSet<_>>()))
+            })
+            .collect();
+        for (i, mut m) in edge_sets {
+            let w = &mut self.graph[EdgeIndex::new(i)];
+            if !w.members.is_empty() {
+                for &x in &w.members {
+                    m.insert(x);
+                }
+            }
+            w.members = m;
         }
         (self.graph, self.centroid_context, self.seqid_to_centroid)
     }
